@@ -1,5 +1,33 @@
 # CHANGELOG
 
+## v0.26.32 (2026-12-31)
+
+### Fix
+
+* fix: runnable seed SQL, cross-schema keys, set types (#150)
+
+Executing the generated seed SQL showed that over a third of it failed:
+strings were escaped with backslashes, enum values were unquoted,
+tables were filled before the ones they reference, and keys repeated.
+Rows are now built parent-first with whole referenced keys and unique
+values, typed per column, for Postgres and MySQL. Keys into another
+schema look up an existing row when the seed runs.
+
+Also:
+- keep foreign keys into other schemas in SQLAlchemy models, by
+  declaring the referenced columns as a stand-in table
+- type MySQL SET and multi-bit BIT columns so they can be written
+- keep primary keys and unique constraints of Postgres tables whose
+  names have capitals
+- read backslashes in MySQL enum and set members correctly
+
+Remove the table sorter and helpers the old generator used.
+
+
+Claude-Session: https://claude.ai/code/session_017FeVM91AoBzgfDXESbRQSa
+
+Co-authored-by: Claude Sonnet 5.6 &lt;noreply@anthropic.com&gt; ([`1889566`](https://github.com/kmbhm1/supabase-pydantic/commit/1889566bc2066a3c51c503035029f542ee225471))
+
 ## v0.26.31 (2026-12-31)
 
 ### Build

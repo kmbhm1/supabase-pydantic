@@ -1426,7 +1426,7 @@ mypy = [
 
 [[package]]
 name = "supabase-pydantic"
-version = "0.26.31"
+version = "0.26.32"
 source = { editable = "." }
 dependencies = [
     { name = "click" },

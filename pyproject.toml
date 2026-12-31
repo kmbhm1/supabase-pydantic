@@ -1,6 +1,6 @@
 [project]
 name = "supabase-pydantic"
-version = "0.26.31"
+version = "0.26.32"
 description = "A Pydantic(+) model generator for Supabase"
 authors = [{ name = "K Boehm", email = "kmbhm1@gmail.com" }]
 license = { text = "MIT" }

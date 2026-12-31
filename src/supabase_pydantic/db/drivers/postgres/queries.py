@@ -59,7 +59,8 @@ SELECT
         WHEN c.data_type = 'ARRAY' THEN pg_catalog.format_type(e.oid, NULL)
         ELSE NULL
     END AS array_element_type,
-    pgd.description
+    pgd.description,
+    c.is_generated = 'ALWAYS' AS is_computed
 FROM
     information_schema.columns AS c
 JOIN

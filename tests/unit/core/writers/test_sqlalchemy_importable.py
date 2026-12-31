@@ -11,8 +11,13 @@ from supabase_pydantic.core.models import EnumInfo
 from supabase_pydantic.core.writers.sqlalchemy import SqlAlchemyFastAPIWriter
 from supabase_pydantic.db.database_type import DatabaseType
 from supabase_pydantic.db.marshalers.relationships import analyze_table_relationships
-from supabase_pydantic.db.marshalers.schema import add_user_defined_types_to_tables
+from supabase_pydantic.db.marshalers.column import get_alias, standardize_column_name
+from supabase_pydantic.db.marshalers.schema import (
+    add_user_defined_types_to_tables,
+    get_table_details_from_columns,
+)
 from supabase_pydantic.db.models import ColumnInfo, ConstraintInfo, ForeignKeyInfo, TableInfo
+from supabase_pydantic.db.seed.generator import sql_column_name
 
 pytestmark = [pytest.mark.unit, pytest.mark.writers, pytest.mark.sqlalchemy]
 
@@ -136,3 +141,37 @@ def test_enum_values_come_from_the_type_in_the_same_schema():
     add_user_defined_types_to_tables({('public', 'books'): target}, 'public', enums, mappings)
 
     assert target.columns[0].enum_info.values == ['draft']
+
+
+@pytest.mark.parametrize(
+    ('column_name', 'attribute'),
+    [
+        ('plain', 'plain'),
+        ('class', 'field_class'),
+        ('Mixed Case', 'Mixed_Case'),
+        ('with-dash', 'with_dash'),
+        ('1st', 'field_1st'),
+        ('_hidden', 'field_hidden'),
+    ],
+)
+def test_column_names_become_attribute_names(column_name, attribute):
+    assert standardize_column_name(column_name) == attribute
+    assert get_alias(column_name) == (None if attribute == column_name else column_name)
+
+
+def test_names_that_map_to_the_same_attribute_are_both_kept():
+    rows = [
+        ('public', 't', name, None, 'YES', 'text', None, 'BASE TABLE', None, 'text', None, None, False)
+        for name in ('a b', 'a_b', 'a-b')
+    ]
+
+    (target,) = get_table_details_from_columns(rows).values()
+
+    assert [(c.name, c.alias) for c in target.columns] == [('a_b', 'a b'), ('a_b_', 'a_b'), ('a_b__', 'a-b')]
+
+
+def test_seed_sql_uses_database_column_names():
+    names = ['plain', '_hidden', 'class', 'with-dash', 'Mixed']
+    columns = [column(standardize_column_name(n), alias=get_alias(n)) for n in names]
+
+    assert [sql_column_name(c) for c in columns] == ['plain', '_hidden', '"class"', '"with-dash"', '"Mixed"']

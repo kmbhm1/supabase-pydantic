@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 from sqlalchemy import create_engine, exc, select
+from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.orm import Session, configure_mappers
 
 from supabase_pydantic.cli import cli
@@ -95,9 +96,38 @@ def test_postgres_sqlalchemy_models_work(tmp_path, postgres_schema_url, extra):
     engine.dispose()
 
 
+def test_postgres_computed_columns_and_odd_names(tmp_path, postgres_schema_url):
+    """The database fills computed columns, and any column name becomes a usable attribute."""
+    m = generate(tmp_path, 'sqlalchemy', 'postgres', postgres_schema_url, POSTGRES_SCHEMA)
+    values = {
+        'field_metadata': {'a': 1},
+        'field_registry': 'r',
+        'field_class': 'c',
+        'Mixed_Case': 'm',
+        'with_dash': 'd',
+        'field_1st': 'f',
+        'field_hidden': 'h',
+        'span': Range(1, 5),
+    }
+    engine = create_engine(postgres_schema_url)
+
+    with Session(engine) as session:
+        row = m['Oddities'](qty=2, **values)
+        session.add(row)
+        session.commit()
+        assert row.doubled == 4
+        row.qty = 5
+        session.commit()
+        assert row.doubled == 10
+        assert {name: getattr(row, name) for name in values} == values
+    engine.dispose()
+
+
 def test_postgres_pydantic_models_import(tmp_path, postgres_schema_url):
     """The Pydantic output is valid Python even with enum values that are not identifiers."""
     m = generate(tmp_path, 'pydantic', 'postgres', postgres_schema_url, POSTGRES_SCHEMA)
+    assert 'doubled' not in m['OdditiesInsert'].model_fields
+    assert m['OdditiesInsert'].model_validate({'qty': 1, '1st': 'f'}).field_1st == 'f'
     (enum,) = [value for name, value in m.items() if name.endswith('BookStatusEnum')]
     assert [member.value for member in enum] == ['draft', 'out-of-print']
 
@@ -122,4 +152,8 @@ def test_mysql_sqlalchemy_models_work(tmp_path, mysql_schema):
         book = session.scalars(select(m['Books'])).one()
         assert (book.status, book.author.name, book.author.mentor.name) == ('out-of-print', 'Bo', 'Ann')
         assert session.scalars(select(m['Cities'])).one().region.code == 'be'
+        oddity = m['Oddities'](qty=2, field_metadata='m', with_dash='d', field_1st='f')
+        session.add(oddity)
+        session.commit()
+        assert (oddity.doubled, oddity.field_metadata, oddity.with_dash, oddity.field_1st) == (4, 'm', 'd', 'f')
     engine.dispose()

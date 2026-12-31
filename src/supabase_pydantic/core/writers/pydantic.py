@@ -130,7 +130,7 @@ class PydanticFastAPIClassWriter(AbstractClassWriter):
     def write_column(self, c: ColumnInfo, add_comment: bool = True) -> str:
         """Write a column definition for a Pydantic model."""
         # Skip auto-generated fields for Insert and Update models
-        if (self.class_type in [WriterClassType.INSERT, WriterClassType.UPDATE]) and c.is_identity:
+        if (self.class_type in [WriterClassType.INSERT, WriterClassType.UPDATE]) and (c.is_identity or c.is_computed):
             return ''
 
         is_array = c.datatype.startswith('list[')
@@ -253,7 +253,7 @@ class PydanticFastAPIClassWriter(AbstractClassWriter):
 
             # First gather all field properties
             for c in self.separated_columns.primary_keys + self.separated_columns.remaining:
-                if c.is_identity:
+                if c.is_identity or c.is_computed:
                     if self.class_type == WriterClassType.INSERT:
                         primary_key_comments.append(f'# {c.name}: auto-generated')
                     continue
@@ -269,7 +269,7 @@ class PydanticFastAPIClassWriter(AbstractClassWriter):
             # Then organize fields by required/optional
             for c in self.separated_columns.remaining:
                 # Skip identity columns for Insert/Update
-                if c.is_identity:
+                if c.is_identity or c.is_computed:
                     continue
 
                 # For Update models, all fields are optional

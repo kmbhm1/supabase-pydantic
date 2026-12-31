@@ -10,6 +10,16 @@ from supabase_pydantic.db.database_type import DatabaseType
 from supabase_pydantic.db.models import ColumnInfo, ForeignKeyInfo, SortedColumns, TableInfo
 from supabase_pydantic.utils.types import get_sqlalchemy_v2_type
 
+# Postgres range types and the Python type of their bounds, with the import it needs
+RANGE_BOUNDS = {
+    'int4range': ('int', None),
+    'int8range': ('int', None),
+    'numrange': ('Decimal', 'from decimal import Decimal'),
+    'daterange': ('datetime.date', 'import datetime'),
+    'tsrange': ('datetime.datetime', 'import datetime'),
+    'tstzrange': ('datetime.datetime', 'import datetime'),
+}
+
 
 def column_type(c: ColumnInfo, database_type: DatabaseType) -> tuple[str, str, list[str]]:
     """Return the SQLAlchemy type expression, the Python type, and the imports they need."""
@@ -26,6 +36,11 @@ def column_type(c: ColumnInfo, database_type: DatabaseType) -> tuple[str, str, l
         enum_class = c.enum_info.python_class_name()
         sql = f'Enum(*[e.value for e in {enum_class}], name="{c.enum_info.name}", schema="{c.enum_info.schema}")'
         return sql, 'str', ['from sqlalchemy import Enum']
+
+    if db_type in RANGE_BOUNDS:
+        bound, bound_import = RANGE_BOUNDS[db_type]
+        imports = [f'from sqlalchemy.dialects.postgresql import {name}' for name in (db_type.upper(), 'Range')]
+        return db_type.upper(), f'Range[{bound}]', imports + ([bound_import] if bound_import else [])
 
     # Drivers return money as formatted text, and SQLAlchemy cannot read it as a number
     if db_type == 'money':
@@ -46,6 +61,11 @@ def column_type(c: ColumnInfo, database_type: DatabaseType) -> tuple[str, str, l
         sql = 'TIMESTAMP(timezone=True)'
         imports.append('from sqlalchemy.dialects.postgresql import TIMESTAMP')
     return sql, python, imports
+
+
+def attribute_name(name: str) -> str:
+    """Rename columns that would clash with attributes of SQLAlchemy's declarative base."""
+    return f'field_{name}' if name in ('metadata', 'registry') else name
 
 
 def needs_fetched_default(c: ColumnInfo) -> bool:
@@ -137,7 +157,7 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
             required_fields = [
                 c.name
                 for c in self.table.columns
-                if not (c.is_nullable or c.has_default or c.is_identity or c.is_generated)
+                if not (c.is_nullable or c.has_default or c.is_identity or c.is_generated or c.is_computed)
             ]
             if required_fields:
                 tablename_str += f'\t# Required fields: {", ".join(required_fields)}'
@@ -161,7 +181,7 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
     def write_column(self, c: ColumnInfo) -> str:
         """Method to generate column definition for the class."""
         # Skip auto-generated fields for Insert and Update models
-        if (self.class_type in [WriterClassType.INSERT, WriterClassType.UPDATE]) and c.is_identity:
+        if (self.class_type in [WriterClassType.INSERT, WriterClassType.UPDATE]) and (c.is_identity or c.is_computed):
             return ''
 
         # A column whose name clashes with a Python name keeps its database name.
@@ -169,6 +189,7 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
         is_derived = self.class_type in [WriterClassType.INSERT, WriterClassType.UPDATE]
 
         base_type, pyth_type, _ = column_type(c, self.database_type)
+        attribute = attribute_name(c.name)
 
         # For Update models, all fields are optional
         force_optional = self.class_type == WriterClassType.UPDATE
@@ -182,11 +203,11 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
         col_dtype = f'{pyth_type}' + (' | None' if make_nullable else '')
 
         if is_derived:
-            if db_name != c.name:
-                return f"{c.name}: Mapped[{col_dtype}] = __table__.c['{db_name}']"
-            return f'{c.name}: Mapped[{col_dtype}]'
+            if db_name != attribute:
+                return f"{attribute}: Mapped[{col_dtype}] = __table__.c['{db_name}']"
+            return f'{attribute}: Mapped[{col_dtype}]'
 
-        positional = [f'"{db_name}"'] if db_name != c.name else []
+        positional = [f'"{db_name}"'] if db_name != attribute else []
         positional.append(base_type)
         positional.extend(f'ForeignKey("{target}")' for target in self._foreign_key_targets(c))
 
@@ -194,8 +215,10 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
         if c.primary:
             field_values['primary_key'] = 'True'
         # Otherwise the ORM sends NULL (or demands a key) instead of letting the database fill it in
-        if needs_fetched_default(c):
+        if needs_fetched_default(c) or c.is_computed:
             field_values['server_default'] = 'FetchedValue()'
+        if c.is_computed:
+            field_values['server_onupdate'] = 'FetchedValue()'
         if c.is_unique:
             field_values['unique'] = 'True'
         # Always add nullable property if applicable
@@ -203,7 +226,7 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
             field_values['nullable'] = 'True'
 
         arguments = positional + [f'{k}={v}' for k, v in field_values.items()]
-        return f'{c.name}: Mapped[{col_dtype}] = mapped_column({", ".join(arguments)})'
+        return f'{attribute}: Mapped[{col_dtype}] = mapped_column({", ".join(arguments)})'
 
     def _foreign_keys_by_constraint(self) -> dict[str, list[ForeignKeyInfo]]:
         """Group this table's own foreign keys by constraint, skipping targets outside the file."""
@@ -307,7 +330,7 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
             usable = [c for c in usable if not c.is_identity]
             names = [f"__table__.c['{c.alias or c.name}']" for c in usable or self.table.columns]
         else:
-            names = [c.name for c in usable or self.table.columns]
+            names = [attribute_name(c.name) for c in usable or self.table.columns]
         return (
             '\t# No primary key in the database: rows are identified by their column values.\n'
             f"\t__mapper_args__ = {{'primary_key': [{', '.join(names)}]}}"
@@ -438,7 +461,7 @@ class SqlAlchemyFastAPIWriter(AbstractFileWriter):
             imports.add('from sqlalchemy import PrimaryKeyConstraint')
         if any(len(fks) > 1 for t in self.tables for fks in self._composite_keys(t)):
             imports.add('from sqlalchemy import ForeignKeyConstraint')
-        if any(needs_fetched_default(c) for t in self.tables for c in t.columns):
+        if any(needs_fetched_default(c) or c.is_computed for t in self.tables for c in t.columns):
             imports.add('from sqlalchemy import FetchedValue')
         if any(c.enum_info is not None for t in self.tables for c in t.columns):
             imports.add('from enum import Enum as PyEnum')
@@ -500,7 +523,7 @@ class SqlAlchemyFastAPIWriter(AbstractFileWriter):
         """Build both ends of every relationship from the foreign keys, so back_populates always match."""
         tables = {(t.schema, t.name): t for t in self.tables}
         lines: dict[tuple[str, str], list[str]] = {}
-        taken = {key: {c.name for c in t.columns} for key, t in tables.items()}
+        taken = {key: {attribute_name(c.name) for c in t.columns} for key, t in tables.items()}
 
         def _unique(key: tuple[str, str], name: str) -> str:
             candidate, number = name, 1
@@ -545,11 +568,11 @@ class SqlAlchemyFastAPIWriter(AbstractFileWriter):
                 backward = _unique(parent_key, backward)
 
                 child_class, parent_class = _class(child), _class(parent)
-                foreign = ', '.join(f'{child_class}.{c.name}' for c in columns)
+                foreign = ', '.join(f'{child_class}.{attribute_name(c.name)}' for c in columns)
                 foreign = f'"[{foreign}]"'
                 remote = ''
                 if parent_key == key:
-                    referenced = ', '.join(f'{parent_class}.{fk.foreign_column_name}' for fk in fks)
+                    referenced = ', '.join(f'{parent_class}.{attribute_name(fk.foreign_column_name)}' for fk in fks)
                     remote = f', remote_side="[{referenced}]"'
                 optional = ' | None' if any(c.is_nullable for c in columns) else ''
 

@@ -46,6 +46,19 @@ CREATE TABLE {s}.cities (
 );
 CREATE TABLE {s}.audit_log (message text);
 CREATE VIEW {s}.book_titles AS SELECT id, title FROM {s}.books;
+CREATE TABLE {s}.oddities (
+    id serial PRIMARY KEY,
+    qty integer NOT NULL,
+    doubled integer NOT NULL GENERATED ALWAYS AS (qty * 2) STORED,
+    metadata jsonb,
+    registry text,
+    "class" text,
+    "Mixed Case" text,
+    "with-dash" text,
+    "1st" text,
+    "_hidden" text,
+    span int4range
+);
 """
 
 OTHER_TABLES = """
@@ -75,8 +88,16 @@ MYSQL_TABLES = [
         region_code varchar(8) NOT NULL,
         FOREIGN KEY (country, region_code) REFERENCES regions (country, code)
     )""",
+    """CREATE TABLE oddities (
+        id int AUTO_INCREMENT PRIMARY KEY,
+        qty int NOT NULL,
+        doubled int AS (qty * 2) STORED NOT NULL,
+        metadata text,
+        `with-dash` text,
+        `1st` text
+    )""",
 ]
-MYSQL_TABLE_NAMES = ['cities', 'books', 'regions', 'authors']
+MYSQL_TABLE_NAMES = ['oddities', 'cities', 'books', 'regions', 'authors']
 
 
 @pytest.fixture

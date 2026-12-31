@@ -1,6 +1,7 @@
 import builtins
 import keyword
 import logging
+import re
 
 from supabase_pydantic.db.database_type import DatabaseType
 from supabase_pydantic.db.type_factory import TypeMapFactory
@@ -34,29 +35,26 @@ def column_name_reserved_exceptions(column_name: str) -> bool:
 
 
 def standardize_column_name(column_name: str, disable_model_prefix_protection: bool = False) -> str | None:
-    """Check if the column name is a reserved keyword or built-in name and replace it if necessary.
+    """Turn a database column name into a name that can be used as a Python attribute.
 
-    If disable_model_prefix_protection is True, only process reserved keywords, not model_ prefix.
+    Characters that are not allowed in identifiers become underscores. Names starting with a digit or an underscore
+    (which Pydantic treats as private) and reserved names get a `field_` prefix. The latter check can skip the
+    model_ prefix with disable_model_prefix_protection.
     """
-    return (
-        f'field_{column_name}'
-        if column_name_is_reserved(column_name, disable_model_prefix_protection)
-        and not column_name_reserved_exceptions(column_name)
-        else column_name
-    )
+    name = column_name if column_name.isidentifier() else re.sub(r'\W', '_', column_name)
+    if name.startswith('_'):
+        return f'field{name}'
+    if name[:1].isdigit() or (
+        column_name_is_reserved(name, disable_model_prefix_protection) and not column_name_reserved_exceptions(name)
+    ):
+        return f'field_{name}'
+    return name
 
 
 def get_alias(column_name: str, disable_model_prefix_protection: bool = False) -> str | None:
-    """Provide the original column name as an alias for Pydantic.
-
-    If disable_model_prefix_protection is True, don't create aliases for model_ prefixed columns.
-    """
-    return (
-        column_name
-        if column_name_is_reserved(column_name, disable_model_prefix_protection)
-        and not column_name_reserved_exceptions(column_name)
-        else None
-    )
+    """Provide the original column name as an alias when the attribute has to be called something else."""
+    renamed = standardize_column_name(column_name, disable_model_prefix_protection) != column_name
+    return column_name if renamed else None
 
 
 def process_udt_field(

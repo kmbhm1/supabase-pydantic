@@ -39,3 +39,8 @@ def test_generate_seed_data_integration(postgres_schema_url):
         # The first row holds the column names
         assert data_rows
         assert all(len(row) == len(data_rows[0]) for row in data_rows[1:])
+
+    headers = seed_data['oddities'][0]
+    assert '"with-dash"' in headers
+    assert '_hidden' in headers
+    assert 'doubled' not in headers

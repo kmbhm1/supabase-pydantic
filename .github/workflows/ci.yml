@@ -14,8 +14,10 @@ jobs:
         run: |
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-      - uses: actions/setup-python@v5
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
         with:
+          version: "0.14.0"
           python-version: "3.13"
       - run: echo "cache_id=$(date --utc '+%V')" >> $GITHUB_ENV
       - uses: actions/cache@v4
@@ -24,17 +26,7 @@ jobs:
           path: .cache
           restore-keys: |
             mkdocs-material-
-      - name: Install Poetry
-        uses: snok/install-poetry@v1
-        with:
-          version: 1.7.1
-          virtualenvs-create: true
-          virtualenvs-in-project: true
       - name: Install dependencies and package
-        run: |
-          poetry install
-          pip install -e .
-      - name: Install documentation dependencies
-        run: pip install mkdocs-material mkdocstrings 'mkdocstrings[python]' mkdocs-redirects pymdown-extensions
+        run: uv sync --locked
       - name: Build and deploy docs
-        run: mkdocs gh-deploy --force
+        run: uv run mkdocs gh-deploy --force

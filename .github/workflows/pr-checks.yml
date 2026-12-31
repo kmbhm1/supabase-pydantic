@@ -1,0 +1,77 @@
+name: PR checks
+
+# Rehearses what otherwise only runs after a merge to main.
+on:
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  release-rehearsal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: "3.10"
+
+      - name: Version, lock, and build without pushing
+        run: .github/scripts/release-rehearsal.sh
+
+      - name: Build docs
+        run: |
+          uv sync --locked
+          uv run mkdocs build
+
+  generate:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: test_db
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U test_user -d test_db" --health-interval 5s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_USER: test_user
+          MYSQL_PASSWORD: test_password
+          MYSQL_DATABASE: test_db
+          MYSQL_ROOT_PASSWORD: root_password
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -u test_user -ptest_password" --health-interval 5s
+          --health-retries 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: "3.10"
+
+      - name: Load the test schemas
+        env:
+          PGPASSWORD: test_password
+          MYSQL_PWD: test_password
+        run: |
+          psql -h 127.0.0.1 -U test_user -d test_db -v ON_ERROR_STOP=1 -f .github/scripts/schema-postgres.sql
+          mysql -h 127.0.0.1 -u test_user test_db < .github/scripts/schema-mysql.sql
+
+      - name: Generate models from the built package
+        run: |
+          .github/scripts/smoke.sh \
+            postgresql://test_user:test_password@127.0.0.1:5432/test_db \
+            mysql://test_user:test_password@127.0.0.1:3306/test_db

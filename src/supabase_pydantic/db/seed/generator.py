@@ -1,15 +1,14 @@
-import keyword
+"""Generate seed rows that a database accepts: parents first, keys unique, and values typed for each column."""
+
+import json
 import logging
 import re
-from collections.abc import Callable, Generator
-from itertools import islice, product
-from math import inf, prod
-from random import choice, randint
+from random import choice, randint, random, uniform
 from typing import Any
 
-from supabase_pydantic.db.graph import sort_tables_for_insert
-from supabase_pydantic.db.models import ColumnInfo, TableInfo
-from supabase_pydantic.db.seed.fake import format_for_postgres, generate_fake_data, guess_datetime_order
+from supabase_pydantic.db.database_type import DatabaseType
+from supabase_pydantic.db.models import ColumnInfo, ForeignKeyInfo, TableInfo
+from supabase_pydantic.db.seed.fake import faker, guess_and_generate_fake_data, guess_datetime_order
 
 # Get Logger
 logger = logging.getLogger(__name__)
@@ -18,29 +17,70 @@ logger = logging.getLogger(__name__)
 # Maximum number of rows to generate
 MAX_ROWS = 200
 
+TEXT_TYPES = {
+    'text',
+    'varchar',
+    'character varying',
+    'char',
+    'character',
+    'name',
+    'citext',
+    'tinytext',
+    'mediumtext',
+    'longtext',
+}
+BINARY_TYPES = {'binary', 'varbinary', 'tinyblob', 'blob', 'mediumblob', 'longblob'}
+# Largest value to generate for each integer type
+INTEGER_LIMITS = {
+    'tinyint': 127,
+    'smallint': 32_000,
+    'int2': 32_000,
+    'oid': 100_000,
+    'mediumint': 100_000,
+    'int': 100_000,
+    'int4': 100_000,
+    'integer': 100_000,
+    'bigint': 100_000,
+    'int8': 100_000,
+}
+RANGE_VALUES = {
+    'int4range': '[1,10)',
+    'int8range': '[1,10)',
+    'numrange': '[1.5,9.5)',
+    'daterange': '[2020-01-01,2021-01-01)',
+    'tsrange': '[2020-01-01 00:00:00,2021-01-01 00:00:00)',
+    'tstzrange': '[2020-01-01 00:00:00+00,2021-01-01 00:00:00+00)',
+}
+# Words that Postgres or MySQL will not accept as bare identifiers
+RESERVED_WORDS = frozenset(
+    """
+    all analyse analyze and any array as asc asymmetric authorization between bigint binary blob both by case
+    cast change char check collate collation column concurrently condition constraint convert create cross
+    current current_catalog current_date current_role current_schema current_time current_timestamp current_user
+    database databases default deferrable delete desc describe distinct div do double drop dual each else end
+    except exists explain false fetch float for force foreign freeze from full fulltext function grant group
+    groups having if ignore ilike in index initially inner insert int integer intersect interval into is isnull
+    join key keys kill lateral leading left like limit load localtime localtimestamp lock long match mod natural
+    not notnull null numeric of offset on only optimize option or order outer over overlaps partition placing
+    precision primary procedure range rank read recursive references regexp release rename replace require
+    restrict return returning revoke right row rows schema select session_user set show similar smallint some
+    spatial sql ssl starting symmetric system table tablesample then to trailing trigger true union unique
+    unlock unsigned update usage use user using values varchar variadic varying verbose view when where window
+    with write xor
+    """.split()
+)
+# Returned for a column with no value to offer
+NO_VALUE = object()
 
-def total_possible_combinations(table: TableInfo) -> float:
-    """Get the number of maximum rows for a table based on the unique rows."""
-    if not table.has_unique_constraint():
-        return inf
 
-    values = []
-    for c in table.columns:
-        if c.is_unique:
-            if c.user_defined_values:
-                values.append(len(c.user_defined_values))  # Only add the length if there are user defined values.
-            else:
-                return inf  # If any unique column doesn't have defined values, the possibilities are infinite.
+class SeedRows(list):
+    """The header and rows for one table, and whether its identity columns are being written explicitly."""
 
-    return float(prod(values))  # Ensure that the product is in float to handle large numbers properly.
+    overriding_identity: bool = False
 
 
-def sql_column_name(column: ColumnInfo) -> str:
-    """Return the column's database name, quoted if SQL would not read it as written."""
-    name: str = column.alias or column.name
-    if re.fullmatch(r'[a-z_][a-z0-9_]*', name) and not keyword.iskeyword(name):
-        return name
-    return f'"{name}"'
+class SqlExpression(str):
+    """SQL to write as it is, rather than as a quoted value."""
 
 
 def random_num_rows() -> int:
@@ -48,183 +88,269 @@ def random_num_rows() -> int:
     return randint(10, MAX_ROWS)
 
 
-def pick_random_foreign_key(column_name: str, table: TableInfo, remember_fn: Callable) -> Any:
-    """Pick a random foreign key value for a column."""
-    fk = next((fk for fk in table.foreign_keys if fk.column_name == column_name and not fk.is_reverse), None)
-    if fk is None:
-        # TODO: change this to debug logging
-        # print(f'Could not find foreign table for column {column_name}')
+def quote_identifier(name: str, database_type: DatabaseType = DatabaseType.POSTGRES) -> str:
+    """Quote a table or column name if SQL would not read it as written."""
+    if re.fullmatch(r'[a-z_][a-z0-9_]*', name) and name not in RESERVED_WORDS:
+        return name
+    mark = '`' if database_type == DatabaseType.MYSQL else '"'
+    return f'{mark}{name.replace(mark, mark * 2)}{mark}'
+
+
+def sql_column_name(column: ColumnInfo, database_type: DatabaseType = DatabaseType.POSTGRES) -> str:
+    """Return the column's database name, ready to use in SQL."""
+    return quote_identifier(column.alias or column.name, database_type)
+
+
+def sql_table_name(table: TableInfo, database_type: DatabaseType = DatabaseType.POSTGRES) -> str:
+    """Return the table's name, qualified when a Postgres table is outside the public schema."""
+    name = quote_identifier(table.name, database_type)
+    if database_type == DatabaseType.MYSQL or table.schema == 'public':
+        return name
+    return f'{quote_identifier(table.schema, database_type)}.{name}'
+
+
+def sql_literal(value: Any, database_type: DatabaseType = DatabaseType.POSTGRES) -> str:
+    """Write a Python value as a SQL literal. Lists become Postgres array literals."""
+    if isinstance(value, SqlExpression):
+        return value
+    if value is None:
         return 'NULL'
-    else:
-        try:
-            values = remember_fn(fk.foreign_table_name, fk.foreign_column_name)
-            # Nothing to pick yet, e.g. a table that references itself
-            return choice(list(values)) if values else 'NULL'
-        except KeyError:
-            # TODO: change this to debug logging
-            # print(f'Could not find foreign table for column {column_name}')
-            return 'NULL'
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, int | float):
+        return str(value)
+    if isinstance(value, list):
+        elements = (str(v).replace('\\', '\\\\').replace('"', '\\"') for v in value)
+        value = '{' + ','.join(f'"{e}"' for e in elements) + '}'
+    text = str(value).replace("'", "''")
+    # MySQL also treats a backslash as an escape character
+    if database_type == DatabaseType.MYSQL:
+        text = text.replace('\\', '\\\\')
+    return f"'{text}'"
 
 
-def unique_data_rows(table: TableInfo, remember_fn: Callable) -> list[dict[str, Any]]:
-    """Generate unique data rows for a table based on the unique columns."""
-    if not table.has_unique_constraint():
-        return []
+def random_value(column: ColumnInfo, data_type: str | None = None) -> Any:
+    """Return a value of the column's type, or NO_VALUE if the type is not supported."""
+    data_type = (data_type or column.post_gres_datatype).lower()
 
-    # Get the unique columns, in order
-    # names, values, columns = zip(*[(c.name, c.user_defined_values, c) for c in table.columns if c.is_unique])
-    names, values, columns = [], [], []
-    for c in table.columns:
-        if c.is_unique:
-            names.append(c.name)
-            values.append(c.user_defined_values)
-            columns.append(c)
+    if data_type == 'array' or data_type.endswith('[]'):
+        element = (column.array_element_type or data_type).removesuffix('[]').lstrip('_').strip('"')
+        value = random_value(column, element.removesuffix('[]'))
+        return NO_VALUE if value is NO_VALUE else [value]
 
-    # Get the total number of rows
-    possible_n = total_possible_combinations(table)
-    num_rows = int(possible_n) if possible_n <= MAX_ROWS else random_num_rows()
-    rows = []
+    values = column.enum_info.values if column.enum_info else column.user_defined_values
+    if values:
+        return choice(values)
+    if members := column.set_members():
+        return choice(members)
+    if width := column.bit_width():
+        return randint(0, 2 ** min(width, 31) - 1)
+    if data_type in BINARY_TYPES:
+        return faker.lexify('?' * min(column.max_length or 8, 8))
 
-    # If possible_n is not infinite, generate from finite combinations
-    # This point will only be hit if all unique columns have user-defined values
-    if possible_n != inf:
-        # Lazy iterator
-        all_combinations_iterator = product(*values)  # type: ignore
+    if data_type in TEXT_TYPES:
+        text = str(guess_and_generate_fake_data(column.name) or faker.sentence())
+        return text[: column.max_length] if column.max_length else text
+    if data_type in INTEGER_LIMITS:
+        return randint(1, INTEGER_LIMITS[data_type])
+    if data_type in ('numeric', 'decimal', 'real', 'float', 'double', 'double precision', 'money'):
+        # Precision is not introspected, so stay small enough for narrow columns
+        return round(uniform(1, 9), 2)
 
-        # TODO: since this is a lazy iterator, we value performance over memory
-        # However, in the future there may need to be a way to randomly sample
-        # from the iterator without exhausting it or exceeding memory limits
-        combinations = list(islice(all_combinations_iterator, num_rows))
-        rows = [
-            {n: format_for_postgres(v, col.post_gres_datatype) for n, v, col in zip(names, combo, columns)}
-            for combo in combinations
+    makers: dict[str, Any] = {
+        'boolean': lambda: random() < 0.5,
+        'uuid': faker.uuid4,
+        'date': faker.date,
+        'datetime': lambda: str(faker.date_time()),
+        'timestamp': lambda: str(faker.date_time()),
+        'timestamp without time zone': lambda: str(faker.date_time()),
+        'timestamp with time zone': lambda: str(faker.date_time()),
+        'time': faker.time,
+        'time without time zone': faker.time,
+        'time with time zone': faker.time,
+        'year': lambda: randint(1970, 2030),
+        'interval': lambda: f'{randint(1, 30)} days',
+        'json': lambda: json.dumps({'value': faker.word()}),
+        'jsonb': lambda: json.dumps({'value': faker.word()}),
+        'bytea': lambda: '\\x' + faker.hexify('^^^^^^^^'),
+        'inet': faker.ipv4,
+        'cidr': lambda: f'10.{randint(0, 255)}.{randint(0, 255)}.0/24',
+        'macaddr': faker.mac_address,
+        'xml': lambda: f'<a>{faker.word()}</a>',
+        'tsvector': faker.word,
+        **{name: (lambda literal=literal: literal) for name, literal in RANGE_VALUES.items()},
+    }
+    return makers[data_type]() if data_type in makers else NO_VALUE
+
+
+def unique_keys(table: TableInfo) -> list[list[str]]:
+    """Return the groups of columns whose combined values may not repeat."""
+    keys = [
+        list(c.columns) for c in table.constraints if c.constraint_type() in ('PRIMARY KEY', 'UNIQUE') and c.columns
+    ]
+    if not any(c.constraint_type() == 'PRIMARY KEY' for c in table.constraints):
+        primary = [c.name for c in table.columns if c.primary]
+        keys += [primary] if primary else []
+    covered = {name for key in keys for name in key}
+    return keys + [[c.name] for c in table.columns if c.is_unique and c.name not in covered]
+
+
+def insert_order(tables: list[TableInfo]) -> list[TableInfo]:
+    """Order tables so that each comes after the tables it references, as far as cycles allow."""
+    pending = {(t.schema, t.name): t for t in tables if t.table_type != 'VIEW'}
+    ordered: list[TableInfo] = []
+
+    def _unmet(table: TableInfo) -> list[ForeignKeyInfo]:
+        return [
+            fk
+            for fk in table.foreign_keys
+            if not fk.is_reverse
+            and (parent := (fk.foreign_table_schema, fk.foreign_table_name)) in pending
+            and parent != (table.schema, table.name)
         ]
 
-    # If there are no user-defined values for at least one unique column,
-    # generate random data from combination of unique values arrays and
-    # values that can be anything
-    else:
-        seen_combinations = set()  # Set to track unique combinations
-        i = 0
-        while len(rows) < num_rows:
-            if i >= MAX_ROWS:  # Break if the loop runs too long
-                break
+    def _cost(table: TableInfo) -> tuple[int, int, str]:
+        unmet = _unmet(table)
+        required = {c.name for c in table.columns if not c.is_nullable}
+        # A cycle is broken where the missing references can be left NULL
+        return sum(fk.column_name in required for fk in unmet), len(unmet), table.name
 
-            row = {}
-            for name, val_list, col in zip(names, values, columns):
-                if bool(val_list):  # Pick a random value from the user-defined list (i.e., enums)
-                    row[name] = format_for_postgres(choice(val_list), col.post_gres_datatype)  # type: ignore
-                elif col.is_foreign_key:  # Pick a random foreign key value
-                    row[name] = pick_random_foreign_key(name, table, remember_fn)
-                else:  # Generate random data (e.g., a new username)
-                    row[name] = generate_fake_data(
-                        col.post_gres_datatype, col.nullable(), col.max_length, col.name, col.user_defined_values
-                    )
-            # Create a tuple of the row items sorted by key to ensure uniqueness is properly checked
-            row_tuple = tuple(row[name] for name in sorted(row))
-            if row_tuple not in seen_combinations:
-                seen_combinations.add(row_tuple)
-                rows.append(row)
-
-            # If the combination is not unique, the loop continues without adding the row
-            i += 1
-
-    return rows
+    while pending:
+        table = min(pending.values(), key=_cost)
+        ordered.append(pending.pop((table.schema, table.name)))
+    return ordered
 
 
-def generate_seed_data(tables: list[TableInfo]) -> dict[str, list[list[Any]]]:
-    """Generate seed data for the tables."""
-    seed_data = {}
-    memory: dict[str, dict[str, set[Any]]] = {}
-    sorted_tables, _ = sort_tables_for_insert(tables)
+def _foreign_keys(table: TableInfo) -> list[list[ForeignKeyInfo]]:
+    """Group a table's own foreign keys by constraint."""
+    grouped: dict[str, dict[str, ForeignKeyInfo]] = {}
+    for fk in table.foreign_keys + table.external_foreign_keys:
+        if not fk.is_reverse:
+            grouped.setdefault(fk.constraint_name, {}).setdefault(fk.column_name, fk)
+    return [list(columns.values()) for columns in grouped.values()]
 
-    def _memorize(table_name: str, column_name: str, data: Any) -> None:
-        """Add data to memory."""
-        if table_name not in memory:
-            memory[table_name] = dict()
-        if column_name not in memory[table_name]:
-            memory[table_name][column_name] = set()
-        memory[table_name][column_name].add(data)
 
-    def _remember(table_name: str, column_name: str) -> set[Any]:  # type: ignore
-        """Get data from memory."""
-        try:
-            return memory[table_name][column_name]
-        except KeyError:
-            logger.error(f'Could not remember data for {table_name}.{column_name}')
+def _lookup(fks: list[ForeignKeyInfo], database_type: DatabaseType) -> dict[str, SqlExpression]:
+    """Select the referenced values from a table that is not being seeded, e.g. auth.users.
 
-    def _rows_for_datetime_parsing(
-        data: list[list[Any]], header: list[Any], columns: list[ColumnInfo]
-    ) -> Generator[dict[str, tuple[int, str, Any]], None, None]:
-        """Organize the rows for datetime parsing."""
+    The same row is picked every time, so that the columns of a composite key agree and unique keys stop at one row.
+    """
+    names = [quote_identifier(fk.foreign_column_alias or fk.foreign_column_name, database_type) for fk in fks]
+    schema, table = (
+        quote_identifier(n, database_type) for n in (fks[0].foreign_table_schema, fks[0].foreign_table_name)
+    )
+    source = f'FROM {schema}.{table} ORDER BY {", ".join(names)} LIMIT 1'
+    return {fk.column_name: SqlExpression(f'(SELECT {name} {source})') for fk, name in zip(fks, names)}
 
-        # Ensure there is at least one row (the header row)
-        if not data or len(data) < 2:
-            raise ValueError('Data must contain at least one header row and one data row.')
 
-        # Get mapping of column names to postgres data types
-        column_types = {c.name: c.post_gres_datatype for c in columns}
+def _build_row(
+    table: TableInfo,
+    columns: list[ColumnInfo],
+    generated: dict[tuple[str, str], list[dict[str, Any]]],
+    database_type: DatabaseType,
+) -> dict[str, Any] | None:
+    """Build one row of raw values, or None if a required column cannot be filled."""
+    key = (table.schema, table.name)
+    by_name = {c.name: c for c in columns}
+    row: dict[str, Any] = {}
+    own_references: list[ForeignKeyInfo] = []
 
-        # Iterate over each subsequent row
-        for row in data:
-            # Create a dictionary for the current row
-            row_dict = {}
-            for i, (key, value) in enumerate(zip(header, row)):
-                # Determine the type of the value
-                value_type = column_types[key]  # type(value).__name__
-                # Assign the (type, value) tuple to the corresponding key
-                row_dict[key] = (i, value_type, value)
-
-            # Yield the dictionary for the current row
-            yield row_dict
-
-    for table_name in sorted_tables:
-        table = next((t for t in tables if t.name == table_name), None)
-        if table is None:
-            logger.error(f'Could not find table {table_name}')
+    for fks in _foreign_keys(table):
+        if fks[0] in table.external_foreign_keys:
+            row.update(_lookup(fks, database_type))
             continue
+        parent = (fks[0].foreign_table_schema, fks[0].foreign_table_name)
+        candidates = [
+            r for r in generated.get(parent, []) if all(r.get(fk.foreign_column_name) is not None for fk in fks)
+        ]
+        if candidates:
+            picked = choice(candidates)
+            row.update({fk.column_name: picked[fk.foreign_column_name] for fk in fks})
+        elif all(by_name[fk.column_name].is_nullable for fk in fks if fk.column_name in by_name):
+            row.update({fk.column_name: None for fk in fks})
+        elif parent == key:
+            own_references.extend(fks)  # the first row of a required self-reference points at itself
 
+    foreign = {fk.column_name for fks in _foreign_keys(table) for fk in fks}
+    for column in columns:
+        if column.name in row or any(fk.column_name == column.name for fk in own_references):
+            continue
+        value = NO_VALUE if column.name in foreign else random_value(column)
+        # A value left as NO_VALUE is written as DEFAULT
+        if value is NO_VALUE and not column.has_default:
+            if not column.is_nullable:
+                return None
+            value = None
+        row[column.name] = value
+
+    for fk in own_references:
+        if fk.foreign_column_name not in row:
+            return None
+        row[fk.column_name] = row[fk.foreign_column_name]
+    return row
+
+
+def _order_datetimes(columns: list[ColumnInfo], row: dict[str, Any], literals: list[str]) -> list[str]:
+    """Make related timestamps plausible, e.g. created_at before updated_at."""
+    described = {
+        c.name: (i, c.post_gres_datatype if row[c.name] is not None else '', literals[i]) for i, c in enumerate(columns)
+    }
+    ordered: list[str] = guess_datetime_order(described)
+    return ordered
+
+
+def generate_seed_data(
+    tables: list[TableInfo], database_type: DatabaseType = DatabaseType.POSTGRES
+) -> dict[str, SeedRows]:
+    """Generate seed data for the tables.
+
+    Args:
+        tables: The tables of one schema. Views are skipped.
+        database_type: The database the SQL will run on.
+
+    Returns:
+        SQL table names mapped to a header of column names followed by rows of SQL literals, in insert order.
+    """
+    seed_data: dict[str, SeedRows] = {}
+    generated: dict[tuple[str, str], list[dict[str, Any]]] = {}
+
+    for table in insert_order(tables):
+        key = (table.schema, table.name)
         columns = [c for c in table.columns if not c.is_computed]  # computed columns cannot be inserted
-        unique_rows = unique_data_rows(table, _remember)
-        fake_data = [[c.name for c in columns]]  # Add headers first
-        num_rows = len(unique_rows) if unique_rows else random_num_rows()
-        # print(unique_rows, num_rows)
+        keys = unique_keys(table)
+        seen: list[set[tuple[str, ...]]] = [set() for _ in keys]
+        generated[key] = []
+        rows = SeedRows([[sql_column_name(c, database_type) for c in columns]])
+        rows.overriding_identity = database_type == DatabaseType.POSTGRES and any(c.is_identity for c in columns)
 
-        for i in range(int(num_rows)):
-            row = []
-            for column in columns:
-                # Use unique values already generated to coordinate data additions
-                # correctly.
-                if column.is_unique:
-                    data = unique_rows[i][column.name]
+        target = random_num_rows()
+        for _ in range(target * 3):
+            if len(generated[key]) >= target:
+                break
+            row = _build_row(table, columns, generated, database_type)
+            if row is None:
+                continue
 
-                # Choose a random foreign key value
-                elif column.is_foreign_key:
-                    data = pick_random_foreign_key(column.name, table, _remember)
+            # NULLs never collide
+            values = [
+                tuple(str(row[n]) for n in names) if all(row.get(n) is not None for n in names) else None
+                for names in keys
+            ]
+            if any(v is not None and v in used for v, used in zip(values, seen)):
+                continue
+            for v, used in zip(values, seen):
+                if v is not None:
+                    used.add(v)
 
-                # Else, generate new value
-                else:
-                    data = generate_fake_data(
-                        column.post_gres_datatype,
-                        column.nullable(),
-                        column.max_length,
-                        column.name,
-                        column.user_defined_values,
-                    )
+            generated[key].append(row)
+            literals = [
+                'DEFAULT' if row[c.name] is NO_VALUE else sql_literal(row[c.name], database_type) for c in columns
+            ]
+            rows.append(_order_datetimes(columns, row, literals))
 
-                # Add to memory
-                if column.primary or column.is_unique or column.is_foreign_key:
-                    _memorize(table_name, column.name, data)
-
-                row.append(data)
-            fake_data.append(row)
-
-        # Modify fake data for datetime sequences
-        headers = fake_data[0]
-        fake_data = [guess_datetime_order(row) for row in _rows_for_datetime_parsing(fake_data[1:], headers, columns)]
-        fake_data.insert(0, [sql_column_name(c) for c in columns])
-
-        # Add foreign keys
-        seed_data[table_name] = fake_data
+        if len(rows) > 1:
+            seed_data[sql_table_name(table, database_type)] = rows
+        else:
+            logger.warning(f'No seed data for {table.name}: a required column or reference cannot be filled')
 
     return seed_data

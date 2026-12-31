@@ -1,7 +1,7 @@
 import logging
 
 from supabase_pydantic.db.constants import RelationType
-from supabase_pydantic.db.marshalers.column import standardize_column_name
+from supabase_pydantic.db.marshalers.column import get_alias, standardize_column_name
 from supabase_pydantic.db.models import ForeignKeyInfo, RelationshipInfo, TableInfo
 
 # Get Logger
@@ -274,6 +274,16 @@ def add_foreign_key_info_to_table_details(tables: dict, fk_details: list) -> Non
             missing_source = table_key not in tables
             missing_target = foreign_table_key not in tables
             if missing_target and not missing_source:
+                tables[table_key].external_foreign_keys.append(
+                    ForeignKeyInfo(
+                        constraint_name=constraint_name,
+                        column_name=standardize_column_name(column_name) or column_name,
+                        foreign_table_name=foreign_table_name,
+                        foreign_column_name=standardize_column_name(foreign_column_name) or foreign_column_name,
+                        foreign_table_schema=foreign_table_schema,
+                        foreign_column_alias=get_alias(foreign_column_name),
+                    )
+                )
                 logger.debug(
                     f'Foreign key {constraint_name} references table {foreign_table_schema}.{foreign_table_name} '
                     f'which is not in the current analysis. If you need complete relationship information, '
@@ -365,5 +375,6 @@ def add_foreign_key_info_to_table_details(tables: dict, fk_details: list) -> Non
                 foreign_column_name=standardize_column_name(foreign_column_name) or foreign_column_name,
                 relation_type=relation_type,
                 foreign_table_schema=foreign_table_schema,
+                foreign_column_alias=get_alias(foreign_column_name),
             )
             tables[table_key].add_foreign_key(fk_info)

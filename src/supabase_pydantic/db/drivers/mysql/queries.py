@@ -70,7 +70,8 @@ SELECT
     c.data_type as udt_name,
     NULL as array_element_type,
     c.column_comment as description,
-    c.extra LIKE '%STORED GENERATED%' OR c.extra LIKE '%VIRTUAL GENERATED%' AS is_computed
+    c.extra LIKE '%STORED GENERATED%' OR c.extra LIKE '%VIRTUAL GENERATED%' AS is_computed,
+    c.column_type AS column_type
 FROM
     information_schema.columns AS c
 JOIN

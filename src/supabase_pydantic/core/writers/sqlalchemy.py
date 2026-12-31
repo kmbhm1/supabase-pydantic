@@ -42,6 +42,13 @@ def column_type(c: ColumnInfo, database_type: DatabaseType) -> tuple[str, str, l
         imports = [f'from sqlalchemy.dialects.postgresql import {name}' for name in (db_type.upper(), 'Range')]
         return db_type.upper(), f'Range[{bound}]', imports + ([bound_import] if bound_import else [])
 
+    if members := c.set_members():
+        arguments = ', '.join(repr(m) for m in members)
+        return f'SET({arguments})', 'set[str]', ['from sqlalchemy.dialects.mysql import SET']
+    # A single bit is a boolean; wider ones are integers
+    if (width := c.bit_width()) and width > 1:
+        return f'BIT({width})', 'int', ['from sqlalchemy.dialects.mysql import BIT']
+
     # Drivers return money as formatted text, and SQLAlchemy cannot read it as a number
     if db_type == 'money':
         return 'String', 'str', ['from sqlalchemy import String']
@@ -231,7 +238,7 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
     def _foreign_keys_by_constraint(self) -> dict[str, list[ForeignKeyInfo]]:
         """Group this table's own foreign keys by constraint, skipping targets outside the file."""
         grouped: dict[str, list[ForeignKeyInfo]] = {}
-        for fk in self.table.foreign_keys:
+        for fk in self.table.foreign_keys + self.table.external_foreign_keys:
             if fk.is_reverse:
                 continue
             if self.tables is not None and (fk.foreign_table_schema, fk.foreign_table_name) not in self.tables:
@@ -243,10 +250,12 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
 
     def _target_name(self, fk: ForeignKeyInfo) -> str:
         """Return the schema-qualified database name of the column a foreign key points at."""
-        column_name = fk.foreign_column_name
+        column_name = fk.foreign_column_alias or fk.foreign_column_name
         target = (self.tables or {}).get((fk.foreign_table_schema, fk.foreign_table_name))
         if target is not None:
-            column_name = next((c.alias or c.name for c in target.columns if c.name == column_name), column_name)
+            column_name = next(
+                (c.alias or c.name for c in target.columns if c.name == fk.foreign_column_name), column_name
+            )
         return f'{fk.foreign_table_schema}.{fk.foreign_table_name}.{column_name}'
 
     def _foreign_key_targets(self, c: ColumnInfo) -> list[str]:
@@ -466,17 +475,64 @@ class SqlAlchemyFastAPIWriter(AbstractFileWriter):
         if any(c.enum_info is not None for t in self.tables for c in t.columns):
             imports.add('from enum import Enum as PyEnum')
 
+        if self._external_tables():
+            imports.update(['from sqlalchemy import Column', 'from sqlalchemy import Table'])
+
         for table in self.tables:
             for column in table.columns:
                 imports.update(column_type(column, self.database_type)[2])
 
         return '\n'.join(sorted(imports))
 
+    def _external_tables(self) -> dict[tuple[str, str], TableInfo]:
+        """Describe the tables in other schemas that foreign keys here point at, with the referenced columns only."""
+        local = {(t.schema, t.name) for t in self.tables}
+        external: dict[tuple[str, str], TableInfo] = {}
+        for table in self.tables:
+            by_name = {c.name: c for c in table.columns}
+            for fk in table.foreign_keys + table.external_foreign_keys:
+                key = (fk.foreign_table_schema, fk.foreign_table_name)
+                if fk.is_reverse or key in local or fk.column_name not in by_name:
+                    continue
+                target = external.setdefault(key, TableInfo(name=key[1], schema=key[0], columns=[]))
+                if all(c.name != fk.foreign_column_name for c in target.columns):
+                    # A referenced column has the type of the column that references it
+                    source = by_name[fk.column_name]
+                    target.columns.append(
+                        ColumnInfo(
+                            name=fk.foreign_column_name,
+                            alias=fk.foreign_column_alias,
+                            post_gres_datatype=source.post_gres_datatype,
+                            datatype=source.datatype,
+                            enum_info=source.enum_info,
+                            array_element_type=source.array_element_type,
+                            type_definition=source.type_definition,
+                        )
+                    )
+        return external
+
+    def _known_tables(self) -> dict[tuple[str, str], TableInfo]:
+        """Return every table a foreign key in this file can point at."""
+        return {**self._external_tables(), **{(t.schema, t.name): t for t in self.tables}}
+
+    def _external_table_declarations(self) -> list[str]:
+        """Declare the other schemas' tables, so that SQLAlchemy can resolve the foreign keys."""
+        declarations = []
+        for (schema, name), table in sorted(self._external_tables().items()):
+            columns = ''.join(
+                f"    Column('{c.alias or c.name}', {column_type(c, self.database_type)[0]}),\n" for c in table.columns
+            )
+            declarations.append(
+                f"Table(\n    '{name}',\n    Base.metadata,\n{columns}    schema='{schema}',\n"
+                "    info={'skip_autogenerate': True},\n)"
+            )
+        return declarations
+
     def _composite_keys(self, table: TableInfo) -> list[list[ForeignKeyInfo]]:
         """Group a table's own foreign keys by constraint, keeping targets that are in this file."""
-        known = {(t.schema, t.name) for t in self.tables}
+        known = self._known_tables()
         grouped: dict[str, dict[str, ForeignKeyInfo]] = {}
-        for fk in table.foreign_keys:
+        for fk in table.foreign_keys + table.external_foreign_keys:
             if not fk.is_reverse and (fk.foreign_table_schema, fk.foreign_table_name) in known:
                 grouped.setdefault(fk.constraint_name, {}).setdefault(fk.column_name, fk)
         return [list(columns.values()) for columns in grouped.values()]
@@ -515,7 +571,7 @@ class SqlAlchemyFastAPIWriter(AbstractFileWriter):
             class_type=class_type,
             database_type=self.database_type,
             singular_names=self.singular_names,
-            tables={(t.schema, t.name): t for t in self.tables},  # type: ignore[call-arg]  # SQLAlchemy writers only
+            tables=self._known_tables(),  # type: ignore[call-arg]  # SQLAlchemy writers only
             relationships=self._relationships().get((table.schema, table.name)),
         )
 
@@ -638,6 +694,10 @@ class SqlAlchemyFastAPIWriter(AbstractFileWriter):
         )
         base_section = get_section_comment('Declarative Base', [])
         classes.extend([base_section, declarative_base_class])
+
+        if external := self._external_table_declarations():
+            comments = ['Only the columns referenced from this file, so that foreign keys resolve']
+            classes.extend([get_section_comment('Tables in Other Schemas', comments), *external])
 
         return '\n\n'.join(classes)
 

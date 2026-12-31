@@ -84,6 +84,7 @@ def get_table_details_from_columns(
             array_element_type=array_element_type,
             description=description,
             is_computed=bool(computed and computed[0]),
+            type_definition=computed[1] if len(computed) > 1 else None,
         )
         tables[table_key].add_column(column_info)
 

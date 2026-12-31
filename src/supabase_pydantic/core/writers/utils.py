@@ -68,10 +68,12 @@ def write_seed_file(seed_data: dict[str, list[list[str]]], file_path: str, overw
             for table_name, data in seed_data.items():
                 f.write(f'-- {table_name}\n')
                 headers = data[0]
+                # Postgres refuses explicit values for GENERATED ALWAYS identity columns without this
+                overriding = ' OVERRIDING SYSTEM VALUE' if getattr(data, 'overriding_identity', False) else ''
                 data = data[1:]
                 for row in data:
                     f.write(
-                        f'INSERT INTO {table_name} ({", ".join(headers)}) VALUES ({", ".join([str(r) for r in row])});\n'  # noqa: E501
+                        f'INSERT INTO {table_name} ({", ".join(headers)}){overriding} VALUES ({", ".join([str(r) for r in row])});\n'  # noqa: E501
                     )
                 f.write('\n')
 

@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session, configure_mappers
 
 from supabase_pydantic.cli import cli
 
-from .conftest import POSTGRES_SCHEMA
+from .conftest import OTHER_SCHEMA, POSTGRES_SCHEMA
 
 pytestmark = [
     pytest.mark.integration,
@@ -123,6 +123,20 @@ def test_postgres_computed_columns_and_odd_names(tmp_path, postgres_schema_url):
     engine.dispose()
 
 
+def test_postgres_keys_into_other_schemas(tmp_path, postgres_schema_url):
+    """A key into a schema that has its own file stays in the model and works."""
+    m = generate(tmp_path, 'sqlalchemy', 'postgres', postgres_schema_url, POSTGRES_SCHEMA)
+    member = m['Members']
+    assert [k.target_fullname for k in member.__table__.c.account_id.foreign_keys] == [f'{OTHER_SCHEMA}.accounts.id']
+    engine = create_engine(postgres_schema_url)
+
+    with Session(engine) as session:
+        session.add(member(order=1, account_id=1))
+        session.commit()
+        assert session.scalars(select(member.account_id)).one() == 1
+    engine.dispose()
+
+
 def test_postgres_pydantic_models_import(tmp_path, postgres_schema_url):
     """The Pydantic output is valid Python even with enum values that are not identifiers."""
     m = generate(tmp_path, 'pydantic', 'postgres', postgres_schema_url, POSTGRES_SCHEMA)
@@ -152,8 +166,9 @@ def test_mysql_sqlalchemy_models_work(tmp_path, mysql_schema):
         book = session.scalars(select(m['Books'])).one()
         assert (book.status, book.author.name, book.author.mentor.name) == ('out-of-print', 'Bo', 'Ann')
         assert session.scalars(select(m['Cities'])).one().region.code == 'be'
-        oddity = m['Oddities'](qty=2, field_metadata='m', with_dash='d', field_1st='f')
+        oddity = m['Oddities'](qty=2, field_metadata='m', with_dash='d', field_1st='f', flags={"it's"}, mask=9)
         session.add(oddity)
         session.commit()
         assert (oddity.doubled, oddity.field_metadata, oddity.with_dash, oddity.field_1st) == (4, 'm', 'd', 'f')
+        assert (oddity.flags, oddity.mask) == ({"it's"}, 9)
     engine.dispose()

@@ -1,13 +1,10 @@
-import json
 import logging
 import re
 from datetime import datetime, timedelta
-from random import randint, random
+from random import randint
 from typing import Any, Literal
 
 from faker import Faker
-
-from supabase_pydantic.utils.serialization import CustomJsonEncoder
 
 # Get Logger
 logger = logging.getLogger(__name__)
@@ -32,7 +29,7 @@ def format_for_postgres(value: Any, data_type: str) -> str:
     # String types in PostgreSQL
     if data_type in ['char', 'varchar', 'text']:
         # Replace single quotes in the string to avoid SQL injection issues
-        value = str(value).replace("'", "\\'")
+        value = str(value).replace("'", "''")
         return f"'{value}'"
 
     # Numeric types in PostgreSQL
@@ -229,54 +226,3 @@ def guess_and_generate_fake_data(
             return data
 
     return None  # Return None if no matching pattern found
-
-
-def generate_fake_data(
-    post_gres_datatype: str,
-    is_nullable: bool,
-    max_length: int | None,
-    name: str,
-    user_defined_values: list[str] | None = None,
-    fake: Faker = faker,
-) -> Any:
-    """Generate fake data based on the column datatype."""
-    datatype = post_gres_datatype.lower()
-
-    # If user-defined values are provided, use them regardless of data type
-    if user_defined_values:
-        return user_defined_values[0]
-
-    if is_nullable and random() < 0.15:
-        return 'NULL'
-
-    data_base_on_name = guess_and_generate_fake_data(name, fake)
-    if data_base_on_name:
-        return format_for_postgres(data_base_on_name, post_gres_datatype)
-
-    if datatype in ['integer', 'bigint']:
-        return fake.random_number(digits=(max_length if max_length else 5))
-    elif datatype == 'text' or 'varchar' in datatype or datatype == 'character varying':
-        out = fake.text(max_nb_chars=max_length if max_length else 100).replace("'", r'\'')  # noqa: Q004
-        return format_for_postgres(out, post_gres_datatype)
-    elif datatype == 'boolean':
-        return fake.boolean()
-    elif datatype == 'date':
-        return format_for_postgres(fake.date(), post_gres_datatype)
-    elif datatype == 'timestamp':
-        return format_for_postgres(fake.date_time(), post_gres_datatype)
-    elif datatype == 'timestamp with time zone':
-        return format_for_postgres(fake.date_time(), post_gres_datatype)
-    elif datatype == 'timestamp without time zone':
-        return format_for_postgres(fake.date_time(), post_gres_datatype)
-    elif datatype == 'uuid':
-        return format_for_postgres(fake.uuid4(), post_gres_datatype)
-    elif datatype in ['json', 'jsonb']:
-        out = json.dumps(fake.profile(), cls=CustomJsonEncoder).replace("'", '')
-        return format_for_postgres(out, post_gres_datatype)  # noqa: Q004
-    elif datatype == 'user-defined':
-        if user_defined_values:
-            return format_for_postgres(fake.random_element(user_defined_values), post_gres_datatype)
-        else:
-            return 'NULL'
-    else:
-        return 'NULL'

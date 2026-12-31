@@ -464,7 +464,7 @@ def gen(
         for s, j in jobs.items():  # s = schema, j = jobs
             # Generate seed data
             tables = table_dict[s]
-            seed_data = generate_seed_data(tables)
+            seed_data = generate_seed_data(tables, detected_db_type)
 
             # Check if seed data was generated
             if len(seed_data) == 0:

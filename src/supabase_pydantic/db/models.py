@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -118,10 +119,23 @@ class ColumnInfo(AsDictParent):
     array_element_type: str | None = None  # Stores element type for array columns
     description: str | None = None  # Stores the description of the column
     is_computed: bool = False  # GENERATED ALWAYS AS (expression): only the database writes it
+    type_definition: str | None = None  # MySQL's full type, e.g. set('a','b') or bit(4)
 
     def __str__(self) -> str:
         """Return a string representation of the column."""
         return f'ColumnInfo({self.name}, {self.post_gres_datatype})'
+
+    def set_members(self) -> list[str]:
+        """Return the values a MySQL SET column can hold."""
+        if not self.type_definition or not self.type_definition.startswith('set('):
+            return []
+        quoted = re.findall(r"'((?:[^']|'')*)'", self.type_definition)
+        return [m.replace("''", "'").replace('\\\\', '\\') for m in quoted]
+
+    def bit_width(self) -> int | None:
+        """Return the number of bits in a MySQL BIT column."""
+        match = re.fullmatch(r'bit\((\d+)\)', self.type_definition or '')
+        return int(match[1]) if match else None
 
     @property
     def has_default(self) -> bool:
@@ -169,6 +183,8 @@ class ForeignKeyInfo(AsDictParent):
     foreign_column_name: str
     foreign_table_schema: str = 'public'
     relation_type: RelationType | None = None  # E.g., "One-to-One", "One-to-Many"
+    # Database name of the referenced column, when it differs from foreign_column_name
+    foreign_column_alias: str | None = None
     is_reverse: bool = False  # Added to the referenced table; it is not a constraint on that table
 
 
@@ -204,6 +220,8 @@ class TableInfo(AsDictParent):
     is_bridge: bool = False  # whether the table is a bridge table
     columns: list[ColumnInfo] = field(default_factory=list)
     foreign_keys: list[ForeignKeyInfo] = field(default_factory=list)
+    # Keys into schemas that were not analyzed with this one; no relationship can be built from them
+    external_foreign_keys: list[ForeignKeyInfo] = field(default_factory=list)
     constraints: list[ConstraintInfo] = field(default_factory=list)
     relationships: list[RelationshipInfo] = field(default_factory=list)
     generated_data: list[dict] = field(default_factory=list)
@@ -295,10 +313,6 @@ class TableInfo(AsDictParent):
             result.remaining = []
 
         return result
-
-    def has_unique_constraint(self) -> bool:
-        """Check if the table has unique constraints."""
-        return any(c.constraint_type() == 'UNIQUE' for c in self.constraints)
 
 
 # Connection Models

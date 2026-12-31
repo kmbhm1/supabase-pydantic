@@ -59,11 +59,18 @@ CREATE TABLE {s}.oddities (
     "_hidden" text,
     span int4range
 );
+CREATE TABLE {s}."Members" (
+    id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    "order" integer NOT NULL,
+    account_id integer NOT NULL REFERENCES sbp_integration_other.accounts (id)
+);
 """
 
 OTHER_TABLES = """
 CREATE TYPE {s}.sbp_book_status AS ENUM ('elsewhere');
 CREATE TABLE {s}.books (id serial PRIMARY KEY, status {s}.sbp_book_status);
+CREATE TABLE {s}.accounts (id serial PRIMARY KEY);
+INSERT INTO {s}.accounts DEFAULT VALUES;
 """
 
 MYSQL_TABLES = [
@@ -94,7 +101,10 @@ MYSQL_TABLES = [
         doubled int AS (qty * 2) STORED NOT NULL,
         metadata text,
         `with-dash` text,
-        `1st` text
+        `1st` text,
+        flags set('a', 'it''s'),
+        mask bit(4),
+        `order` int NOT NULL DEFAULT 0
     )""",
 ]
 MYSQL_TABLE_NAMES = ['oddities', 'cities', 'books', 'regions', 'authors']
@@ -115,8 +125,8 @@ def postgres_schema_url() -> Iterator[str]:
 
     drop = f'DROP SCHEMA IF EXISTS {POSTGRES_SCHEMA}, {OTHER_SCHEMA} CASCADE'
     _run(drop)
-    _run(f'CREATE SCHEMA {POSTGRES_SCHEMA};' + POSTGRES_TABLES.format(s=POSTGRES_SCHEMA))
     _run(f'CREATE SCHEMA {OTHER_SCHEMA};' + OTHER_TABLES.format(s=OTHER_SCHEMA))
+    _run(f'CREATE SCHEMA {POSTGRES_SCHEMA};' + POSTGRES_TABLES.format(s=POSTGRES_SCHEMA))
     yield url
     _run(drop)
 

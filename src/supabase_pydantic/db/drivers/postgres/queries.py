@@ -84,7 +84,8 @@ ORDER BY
 GET_CONSTRAINTS = """
 SELECT
     conname AS constraint_name,
-    conrelid::regclass AS table_name,
+    -- relname, not regclass: the latter quotes names with capitals, which then match no table
+    (SELECT relname FROM pg_class WHERE pg_class.oid = conrelid)::text AS table_name,
     array_agg(a.attname) AS columns,
     contype AS constraint_type,
     pg_get_constraintdef(oid) AS constraint_definition

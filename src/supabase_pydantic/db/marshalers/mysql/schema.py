@@ -226,6 +226,7 @@ class MySQLSchemaMarshaler(BaseSchemaMarshaler):
                         column.get('ARRAY_ELEMENT_TYPE'),
                         column.get('description', column.get('COLUMN_COMMENT', '')),
                         column.get('is_computed'),
+                        column.get('column_type'),
                     )
                 )
             else:

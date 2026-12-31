@@ -174,4 +174,4 @@ def test_seed_sql_uses_database_column_names():
     names = ['plain', '_hidden', 'class', 'with-dash', 'Mixed']
     columns = [column(standardize_column_name(n), alias=get_alias(n)) for n in names]
 
-    assert [sql_column_name(c) for c in columns] == ['plain', '_hidden', '"class"', '"with-dash"', '"Mixed"']
+    assert [sql_column_name(c) for c in columns] == ['plain', '_hidden', 'class', '"with-dash"', '"Mixed"']

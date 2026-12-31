@@ -116,7 +116,7 @@ class MySQLSchemaReader(BaseSchemaReader):
         values = []
         for value in matches:
             # Handle backslash escaping
-            processed = value.replace("\\'", "'")
+            processed = value.replace("\\'", "'").replace('\\\\', '\\')
             # Restore the doubled quotes to single quotes
             processed = processed.replace(marker, "'")
             values.append(processed)

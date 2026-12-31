@@ -24,7 +24,7 @@ Unless your change is not trivial, please [create an issue](https://github.com/k
 You will need the following to start developing:
 
 - Python 3.10+
-- [virtualenv](https://virtualenv.pypa.io/en/latest/), [poetry](https://python-poetry.org/), or [pipenv](https://pipenv.pypa.io/en/latest/) for the development environment.
+- [uv](https://docs.astral.sh/uv/) to manage the development environment.
 - [git](https://git-scm.com/) for version control.
 - [make](https://www.gnu.org/software/make/) for running the Makefile commands.
 
@@ -38,8 +38,8 @@ git clone git@github.com:<your username>/supabase-pydantic.git
 cd supabase-pydantic
 
 # Install the dependencies
-# e.g., using poetry
-poetry install
+# Creates .venv from uv.lock
+uv sync
 
 # Setup pre-commit
 make pre-commit-setup
@@ -65,7 +65,7 @@ make test
 # Run linting & formatting
 make lint
 make format
-make check-types
+make typecheck
 
 # Run pre-commit hooks
 make pre-commit

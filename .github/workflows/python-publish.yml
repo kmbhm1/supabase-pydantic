@@ -17,26 +17,21 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
         with:
+          version: "0.14.0"
           python-version: ${{ matrix.python-version }}
 
-      - name: Install Poetry
-        uses: snok/install-poetry@v1
-        with:
-          version: 1.7.1
-          virtualenvs-create: true
-          virtualenvs-in-project: true
-
       - name: Install dependencies
-        run: poetry install
+        run: uv sync --locked
 
       - name: Lint checking
-        run: poetry run ruff check -v --output-format=github --exclude=poc .
+        run: uv run ruff check -v --output-format=github --exclude=poc .
 
       - name: Type checking
-        run: poetry run mypy -v --exclude='^poc/' .
+        run: uv run mypy -v --exclude='^poc/' .
 
   release:
     needs: [lint]
@@ -45,9 +40,6 @@ jobs:
     permissions:
       id-token: write  # IMPORTANT: this permission is mandatory for trusted publishing
       contents: write
-    strategy:
-      matrix:
-        python-version: ["3.10"]
     steps:
       #----------------------------------------------
       #       Create GitHub App Token
@@ -60,7 +52,7 @@ jobs:
           private-key: ${{ secrets.VERSION_BUMPER_SECRET }}
 
       #----------------------------------------------
-      #       Checkout Code and Setup Python
+      #       Checkout Code and Setup uv
       #----------------------------------------------
       - name: Checkout
         uses: actions/checkout@v4
@@ -68,43 +60,12 @@ jobs:
           fetch-depth: 0 # pulls all history and tags for Lerna to detect which packages changed
           token: ${{ steps.app-token.outputs.token }}
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
         with:
-          python-version: ${{ matrix.python-version }}
-
-      #----------------------------------------------
-      #     Install Poetry
-      #----------------------------------------------
-      - name: Install Poetry
-        uses: snok/install-poetry@v1
-        with:
-          version: 1.7.1
-          virtualenvs-create: true
-          virtualenvs-in-project: true
-          installer-parallel: true
-
-      #----------------------------------------------
-      #   Install Dependencies & Build Package
-      #----------------------------------------------
-      - name: Install dependencies
-        run: poetry install
-
-      - name: Build package
-        run: poetry build
-
-      - name: List build artifacts
-        run: ls -la dist/
-
-      #----------------------------------------------
-      #   Upload Coverage to Codecov
-      #----------------------------------------------
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
-        with:
-          verbose: true
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+          version: "0.14.0"
+          python-version: "3.10"
+          enable-cache: false
 
       #----------------------------------------------
       #   Python Semantic Release
@@ -116,6 +77,15 @@ jobs:
           github_token: ${{ steps.app-token.outputs.token }}
 
       #----------------------------------------------
+      #   Build Package (after the version bump)
+      #----------------------------------------------
+      - name: Build package
+        run: uv build --out-dir dist
+
+      - name: List build artifacts
+        run: ls -la dist/
+
+      #----------------------------------------------
       #   Publish to PyPI & GitHub Release
       #----------------------------------------------
       - name: Publish package distributions to PyPI
@@ -124,6 +94,9 @@ jobs:
           packages-dir: dist/
           verbose: true
           print-hash: true
+          # A merge that cuts no release, and the version-bump commit's own run,
+          # build a version PyPI already has. That is not an error.
+          skip-existing: true
 
       - name: Publish package to GitHub Release
         uses: python-semantic-release/upload-to-gh-release@v9.8.5

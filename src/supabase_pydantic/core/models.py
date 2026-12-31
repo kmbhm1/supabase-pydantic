@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 
 
@@ -42,6 +43,9 @@ class EnumInfo:
     def python_member_name(self, value: str) -> str:
         """Converts enum value to a valid Python identifier.
 
-        e.g., 'pending_new' -> 'pending_new'
+        e.g., 'pending_new' -> 'pending_new', 'out-of-print' -> 'out_of_print', '1st' -> 'v_1st'
         """
-        return value.lower()
+        name = re.sub(r'\W', '_', value.lower())
+        if not name.isidentifier() or name.startswith('__'):
+            name = f'v_{name}'
+        return name

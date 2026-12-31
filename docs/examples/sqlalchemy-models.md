@@ -42,76 +42,83 @@ The SQLAlchemy generator creates three types of models for each table:
 
 ### Example Output
 
-For a table like `users`:
+For a `users` table that references `organizations`, generated with `--singular-names` (without it, the classes are named `Users`, `UsersInsert`, and so on). The `Organization` classes are left out here:
 
 ```python
 from __future__ import annotations
-from sqlalchemy import ForeignKey, Integer, String
-from sqlalchemy.dialects.postgresql import UUID, TIMESTAMP
+
+from pydantic import UUID4
+from sqlalchemy import FetchedValue, ForeignKey, Integer, PrimaryKeyConstraint, Text
+from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
 
 class Base(DeclarativeBase):
     """Declarative Base Class."""
+
     pass
+
 
 class User(Base):
     """User base class."""
-    
-    # Class for table: users
-    
+
+    # Class for table: public.users
+
+    __tablename__ = 'users'
+
     # Primary Keys
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    
+
     # Columns
-    email: Mapped[str | None] = mapped_column(String, nullable=True)
-    name: Mapped[str] = mapped_column(String)
-    organization_id: Mapped[UUID4] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id"))
-    
+    name: Mapped[str] = mapped_column(Text)
+    organization_id: Mapped[UUID4] = mapped_column(UUID(as_uuid=True), ForeignKey('public.organizations.id'))
+    email: Mapped[str | None] = mapped_column(Text, nullable=True)
+
     # Relationships
-    organization: Mapped[Organization] = relationship("Organization", back_populates="users")
-    
-    # Table Args
-    __table_args__ = (
-        { 'schema': 'public' }
+    organization: Mapped[Organization] = relationship(
+        'Organization', foreign_keys='[User.organization_id]', back_populates='users'
     )
+
+    # Table Args
+    __table_args__ = (PrimaryKeyConstraint('id', name='users_pkey'), {'schema': 'public'})
+
 
 class UserInsert(Base):
     """User Insert model."""
-    
+
     # Use this model for inserting new records into users table.
     # Auto-generated and identity fields are excluded.
     # Fields with defaults are optional.
     # Primary key field(s): id
-    # Required fields: id, name, organization_id
-    
+    # Required fields: name, organization_id
+
+    __table__ = User.__table__
+
     # Primary Keys
-    id: Mapped[int] = mapped_column(Integer)
-    
+    id: Mapped[int | None]
+
     # Columns
-    email: Mapped[str | None] = mapped_column(String, nullable=True)
-    name: Mapped[str] = mapped_column(String)
-    organization_id: Mapped[UUID4] = mapped_column(UUID(as_uuid=True))
-    
-    # Relationships
-    organization: Mapped[Organization] = relationship("Organization", back_populates="users")
+    name: Mapped[str]
+    organization_id: Mapped[UUID4]
+    email: Mapped[str | None]
+
 
 class UserUpdate(Base):
     """User Update model."""
-    
+
     # Use this model for updating existing records in users table.
     # All fields are optional to support partial updates.
     # Primary key field(s) should be used to identify records: id
-    
+
+    __table__ = User.__table__
+
     # Primary Keys
-    id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    
+    id: Mapped[int | None]
+
     # Columns
-    email: Mapped[str | None] = mapped_column(String, nullable=True)
-    name: Mapped[str | None] = mapped_column(String, nullable=True)
-    organization_id: Mapped[UUID4 | None] = mapped_column(UUID(as_uuid=True), nullable=True)
-    
-    # Relationships
-    organization: Mapped[Organization | None] = relationship("Organization", back_populates="users")
+    name: Mapped[str | None]
+    organization_id: Mapped[UUID4 | None]
+    email: Mapped[str | None]
 ```
 
 ## Key Features
@@ -120,7 +127,7 @@ class UserUpdate(Base):
 
 - Complete representation of table structure
 - Proper handling of primary keys
-- Relationship definitions with back-populates
+- Relationships, defined on both sides of each foreign key
 - Table arguments including schema
 
 ### 2. Insert Models
@@ -134,69 +141,91 @@ class UserUpdate(Base):
 
 - All fields are optional to support partial updates
 - Primary key fields are included but nullable
-- Maintains relationship definitions
+- Map to the base model's table, so they carry no relationships of their own
 - Optimized for PATCH/PUT operations
 
 ## Using SQLAlchemy Models with FastAPI
 
-Here's an example of using these models with FastAPI and SQLAlchemy:
+The generated classes are SQLAlchemy models, not Pydantic models, so FastAPI cannot use them as request bodies or as
+`response_model`. Define Pydantic schemas for the API and use the generated classes for the database. (To generate the
+schemas as well, run `sb-pydantic gen --type pydantic`.)
+
+The example assumes the output shown above is saved as `models.py`:
 
 ```python
-from fastapi import FastAPI, Depends, HTTPException
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, HTTPException
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from .models import User, UserInsert, UserUpdate
-from .database import get_db
+from models import User
 
+engine = create_engine('postgresql://postgres:postgres@127.0.0.1:54322/postgres')
 app = FastAPI()
 
-@app.post("/users/", response_model=User)
-async def create_user(user: UserInsert, db: AsyncSession = Depends(get_db)):
-    db_user = User(
-        name=user.name,
-        email=user.email,
-        organization_id=user.organization_id
-    )
+
+def get_db():
+    with Session(engine) as session:
+        yield session
+
+
+class UserCreate(BaseModel):
+    name: str
+    organization_id: UUID
+    email: str | None = None
+
+
+class UserChange(BaseModel):
+    name: str | None = None
+    organization_id: UUID | None = None
+    email: str | None = None
+
+
+class UserRead(UserCreate):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+
+
+@app.post('/users/', response_model=UserRead)
+def create_user(user: UserCreate, db: Session = Depends(get_db)):
+    db_user = User(**user.model_dump())
     db.add(db_user)
-    await db.commit()
-    await db.refresh(db_user)
+    db.commit()
+    db.refresh(db_user)
     return db_user
 
-@app.patch("/users/{user_id}", response_model=User)
-async def update_user(user_id: int, user_update: UserUpdate, db: AsyncSession = Depends(get_db)):
-    db_user = await db.get(User, user_id)
-    if not db_user:
-        raise HTTPException(status_code=404, detail="User not found")
-    
-    user_data = user_update.model_dump(exclude_unset=True)
-    for key, value in user_data.items():
-        if value is not None:  # Only update provided fields
-            setattr(db_user, key, value)
-    
-    await db.commit()
-    await db.refresh(db_user)
-    return db_user
 
-@app.get("/users/{user_id}", response_model=User)
-async def read_user(user_id: int, db: AsyncSession = Depends(get_db)):
-    db_user = await db.get(User, user_id)
+@app.get('/users/{user_id}', response_model=UserRead)
+def read_user(user_id: int, db: Session = Depends(get_db)):
+    db_user = db.get(User, user_id)
     if db_user is None:
-        raise HTTPException(status_code=404, detail="User not found")
+        raise HTTPException(status_code=404, detail='User not found')
+    return db_user
+
+
+@app.patch('/users/{user_id}', response_model=UserRead)
+def update_user(user_id: int, change: UserChange, db: Session = Depends(get_db)):
+    db_user = db.get(User, user_id)
+    if db_user is None:
+        raise HTTPException(status_code=404, detail='User not found')
+    for key, value in change.model_dump(exclude_unset=True).items():
+        setattr(db_user, key, value)
+    db.commit()
+    db.refresh(db_user)
     return db_user
 ```
 
 ## Best Practices
 
-1. **Use Type-Specific Models**:
-   - Use base models for queries and responses
-   - Use Insert models for creation operations
-   - Use Update models for modification operations
+1. **Keep API and database models apart**:
+   - Use Pydantic schemas for requests and responses
+   - Use the base models for queries, inserts and updates
 
 2. **Partial Updates**:
    - Use `model_dump(exclude_unset=True)` to only include fields that were explicitly set
-   - Only update non-None values to preserve existing data
 
 3. **Relationship Handling**:
    - Consider using dedicated endpoints for managing relationships

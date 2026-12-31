@@ -117,6 +117,7 @@ class ColumnInfo(AsDictParent):
     enum_info: EnumInfo | None = None  # New field for enum metadata
     array_element_type: str | None = None  # Stores element type for array columns
     description: str | None = None  # Stores the description of the column
+    is_computed: bool = False  # GENERATED ALWAYS AS (expression): only the database writes it
 
     def __str__(self) -> str:
         """Return a string representation of the column."""
@@ -168,6 +169,7 @@ class ForeignKeyInfo(AsDictParent):
     foreign_column_name: str
     foreign_table_schema: str = 'public'
     relation_type: RelationType | None = None  # E.g., "One-to-One", "One-to-Many"
+    is_reverse: bool = False  # Added to the referenced table; it is not a constraint on that table
 
 
 @dataclass

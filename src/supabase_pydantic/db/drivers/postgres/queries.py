@@ -16,28 +16,31 @@ FROM information_schema.schemata
 WHERE schema_name NOT IN ('information_schema', 'pg_catalog')
 """
 
+# pg_catalog rather than information_schema: the latter cannot say which column of a composite key
+# references which, so it pairs every local column with every referenced column.
 GET_TABLE_COLUMN_DETAILS = """
 SELECT
-    tc.table_schema,
-    tc.table_name,
-    kcu.column_name,
-    ccu.table_schema AS foreign_table_schema,
-    ccu.table_name AS foreign_table_name,
-    ccu.column_name AS foreign_column_name,
-    tc.constraint_name
+    ns.nspname AS table_schema,
+    tbl.relname AS table_name,
+    col.attname AS column_name,
+    fns.nspname AS foreign_table_schema,
+    ftbl.relname AS foreign_table_name,
+    fcol.attname AS foreign_column_name,
+    con.conname AS constraint_name
 FROM
-    information_schema.table_constraints AS tc
-JOIN
-    information_schema.key_column_usage AS kcu
-  ON tc.constraint_name = kcu.constraint_name
-  AND tc.table_schema = kcu.table_schema
-JOIN
-    information_schema.constraint_column_usage AS ccu
-  ON ccu.constraint_name = tc.constraint_name
-  AND ccu.table_schema = tc.table_schema
+    pg_catalog.pg_constraint AS con
+JOIN pg_catalog.pg_class AS tbl ON tbl.oid = con.conrelid
+JOIN pg_catalog.pg_namespace AS ns ON ns.oid = tbl.relnamespace
+JOIN pg_catalog.pg_class AS ftbl ON ftbl.oid = con.confrelid
+JOIN pg_catalog.pg_namespace AS fns ON fns.oid = ftbl.relnamespace
+CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS keys(attnum, fattnum, position)
+JOIN pg_catalog.pg_attribute AS col ON col.attrelid = tbl.oid AND col.attnum = keys.attnum
+JOIN pg_catalog.pg_attribute AS fcol ON fcol.attrelid = ftbl.oid AND fcol.attnum = keys.fattnum
 WHERE
-    tc.constraint_type = 'FOREIGN KEY'
-    AND tc.table_schema = %s;
+    con.contype = 'f'
+    AND ns.nspname = %s
+ORDER BY
+    tbl.relname, con.conname, keys.position;
 """
 
 GET_ALL_PUBLIC_TABLES_AND_COLUMNS = """
@@ -56,13 +59,15 @@ SELECT
         WHEN c.data_type = 'ARRAY' THEN pg_catalog.format_type(e.oid, NULL)
         ELSE NULL
     END AS array_element_type,
-    pgd.description
+    pgd.description,
+    c.is_generated = 'ALWAYS' AS is_computed
 FROM
     information_schema.columns AS c
 JOIN
     information_schema.tables AS t ON c.table_name = t.table_name AND c.table_schema = t.table_schema
 LEFT JOIN pg_type e
     ON e.typname = c.udt_name
+   AND e.typnamespace = (SELECT oid FROM pg_namespace WHERE nspname = c.udt_schema)
 LEFT JOIN pg_catalog.pg_class cls
     ON cls.relname = c.table_name
    AND cls.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = c.table_schema)
@@ -149,6 +154,8 @@ SELECT a.attname AS column_name,
 FROM pg_attribute a
 JOIN pg_class c ON a.attrelid = c.oid
 JOIN pg_type t ON a.atttypid = t.oid
+JOIN pg_namespace n ON c.relnamespace = n.oid
 WHERE c.relkind IN ('r', 'v') -- Only look at ordinary tables and views
+  AND n.nspname = %s -- Tables of the same name exist in other schemas
   AND NOT a.attisdropped; -- Skip dropped (deleted) columns
 """

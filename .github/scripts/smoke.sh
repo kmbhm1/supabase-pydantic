@@ -13,7 +13,8 @@ trap 'rm -rf "$work"' EXIT
 
 uv build --quiet --wheel --out-dir "$work/dist" "$repo"
 uv venv --quiet "$work/venv"
-uv pip install --quiet --python "$work/venv/bin/python" "$work"/dist/*.whl
+# The generated SQLAlchemy models need SQLAlchemy 2, which the package does not depend on.
+uv pip install --quiet --python "$work/venv/bin/python" "$work"/dist/*.whl 'sqlalchemy>=2,<3'
 
 cd "$work"
 for target in "postgres $postgres_url" "mysql $mysql_url"; do
@@ -29,10 +30,9 @@ for target in "postgres $postgres_url" "mysql $mysql_url"; do
         files="$(find "$out" -name '*.py')"
         [ -n "$files" ] || { echo "$db $type: nothing generated" >&2; exit 1; }
         grep -q 'class Author' $files || { echo "$db $type: no Author model" >&2; exit 1; }
-        # Pydantic output must import. SQLAlchemy output is only syntax-checked: the
-        # generator omits __tablename__, so SQLAlchemy rejects the classes on import.
+        # The output must import, and SQLAlchemy must be able to map it.
         check='import runpy, sys; runpy.run_path(sys.argv[1])'
-        if [ "$type" = sqlalchemy ]; then check='import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")'; fi
+        if [ "$type" = sqlalchemy ]; then check="$check; from sqlalchemy.orm import configure_mappers; configure_mappers()"; fi
         for file in $files; do
             "$work/venv/bin/python" -c "$check" "$file"
         done

@@ -125,7 +125,7 @@ def get_enum_types_mock(mocker):
     mock = mocker.patch('supabase_pydantic.db.marshalers.schema.get_enum_types')
     mock.return_value = [
         # Example enum values setup
-        MagicMock(type_name='my_enum', enum_values=['A', 'B', 'C'])
+        MagicMock(type_name='my_enum', namespace='public', enum_values=['A', 'B', 'C'])
     ]
     return mock
 
@@ -135,7 +135,7 @@ def get_user_type_mappings_mock(mocker):
     mock = mocker.patch('supabase_pydantic.db.marshalers.schema.get_user_type_mappings')
     mock.return_value = [
         # Example user type mappings setup
-        MagicMock(table_name='test_table', column_name='type', type_name='my_enum')
+        MagicMock(table_name='test_table', column_name='type', type_name='my_enum', namespace='public')
     ]
     return mock
 

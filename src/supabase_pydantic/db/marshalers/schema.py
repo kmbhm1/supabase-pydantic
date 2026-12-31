@@ -54,6 +54,7 @@ def get_table_details_from_columns(
             udt_name,
             array_element_type,
             description,
+            *computed,
         ) = row
         table_key: tuple[str, str] = (schema, table_name)
         if table_key not in tables:
@@ -65,9 +66,15 @@ def get_table_details_from_columns(
             else process_udt_field(udt_name, data_type, known_enum_types=enum_types)
         )
 
+        name = standardize_column_name(column_name, disable_model_prefix_protection) or column_name
+        alias = get_alias(column_name, disable_model_prefix_protection)
+        # Different database names can map to one attribute name, e.g. "a b" and "a_b"
+        while any(c.name == name for c in tables[table_key].columns):
+            name, alias = f'{name}_', column_name
+
         column_info = ColumnInfo(
-            name=standardize_column_name(column_name, disable_model_prefix_protection) or column_name,
-            alias=get_alias(column_name, disable_model_prefix_protection),
+            name=name,
+            alias=alias,
             post_gres_datatype=data_type,
             datatype=python_type,
             default=default,
@@ -76,6 +83,7 @@ def get_table_details_from_columns(
             is_identity=identity_generation is not None,
             array_element_type=array_element_type,
             description=description,
+            is_computed=bool(computed and computed[0]),
         )
         tables[table_key].add_column(column_info)
 
@@ -158,7 +166,9 @@ def add_user_defined_types_to_tables(
     # First, process direct enum mappings
     for mapping in mappings:
         table_key = (schema, mapping.table_name)
-        enum_info = next((e for e in enums if e.type_name == mapping.type_name), None)
+        enum_info = next(
+            (e for e in enums if (e.type_name, e.namespace) == (mapping.type_name, mapping.namespace)), None
+        )
         enum_values = enum_info.enum_values if enum_info else None
         if table_key in tables:
             if mapping.column_name in [c.name for c in tables[table_key].columns]:

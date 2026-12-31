@@ -1,6 +1,6 @@
 import pytest
 
-from supabase_pydantic.db.models import ColumnInfo, ConstraintInfo, RelationshipInfo, TableInfo, ForeignKeyInfo
+from supabase_pydantic.db.models import ColumnInfo, ConstraintInfo, TableInfo, ForeignKeyInfo
 from supabase_pydantic.db.constants import RelationType
 from supabase_pydantic.core.writers.sqlalchemy import SqlAlchemyFastAPIClassWriter, SqlAlchemyFastAPIWriter
 
@@ -80,83 +80,6 @@ def tables(table_info):
 
 
 @pytest.fixture
-def blog_tables():
-    """Return a list of TableInfo instances for testing relationships."""
-    return [
-        TableInfo(
-            name='User',
-            schema='public',
-            columns=[
-                ColumnInfo(name='id', post_gres_datatype='uuid', is_nullable=False, primary=True, datatype='UUID'),
-                ColumnInfo(name='email', post_gres_datatype='varchar', is_nullable=False, datatype='str'),
-                ColumnInfo(name='profile_id', post_gres_datatype='uuid', is_nullable=True, datatype='UUID'),
-            ],
-            foreign_keys=[
-                ForeignKeyInfo(
-                    constraint_name='User_profile_id_fkey',
-                    column_name='profile_id',
-                    foreign_table_name='Profile',
-                    foreign_column_name='id',
-                    relation_type=RelationType.ONE_TO_ONE,
-                ),
-            ],
-            relationships=[
-                RelationshipInfo(
-                    table_name='user',
-                    related_table_name='post',
-                    relation_type=RelationType.ONE_TO_MANY,
-                ),
-            ],
-        ),
-        TableInfo(
-            name='Profile',
-            schema='public',
-            columns=[
-                ColumnInfo(name='id', post_gres_datatype='uuid', is_nullable=False, primary=True, datatype='UUID'),
-                ColumnInfo(name='bio', post_gres_datatype='text', is_nullable=True, datatype='str'),
-            ],
-            relationships=[
-                RelationshipInfo(
-                    table_name='profile',
-                    related_table_name='user',
-                    relation_type=RelationType.ONE_TO_ONE,
-                ),
-            ],
-        ),
-        TableInfo(
-            name='Post',
-            schema='public',
-            columns=[
-                ColumnInfo(name='id', post_gres_datatype='uuid', is_nullable=False, primary=True, datatype='UUID'),
-                ColumnInfo(name='title', post_gres_datatype='varchar', is_nullable=False, datatype='str'),
-                ColumnInfo(name='author_id', post_gres_datatype='uuid', is_nullable=False, datatype='UUID'),
-            ],
-            foreign_keys=[
-                ForeignKeyInfo(
-                    constraint_name='Post_author_id_fkey',
-                    column_name='author_id',
-                    foreign_table_name='User',
-                    foreign_column_name='id',
-                    relation_type=RelationType.ONE_TO_MANY,
-                ),
-            ],
-            relationships=[
-                RelationshipInfo(
-                    table_name='post',
-                    related_table_name='comment',
-                    relation_type=RelationType.ONE_TO_MANY,
-                ),
-                RelationshipInfo(
-                    table_name='post',
-                    related_table_name='tag',
-                    relation_type=RelationType.MANY_TO_MANY,
-                ),
-            ],
-        ),
-    ]
-
-
-@pytest.fixture
 def fastapi_class_writer(table_info):
     """Return a SqlAlchemyFastAPIClassWriter instance."""
     return SqlAlchemyFastAPIClassWriter(table_info)
@@ -222,11 +145,11 @@ def test_SqlAlchemyFastAPIClassWriter_write_column(fastapi_class_writer):
         fastapi_class_writer.write_column(
             ColumnInfo(name='company_id', post_gres_datatype='uuid', is_nullable=False, datatype='UUID')
         )
-        == 'company_id: Mapped[UUID4] = mapped_column(UUID(as_uuid=True), ForeignKey("Company.id"))'
+        == 'company_id: Mapped[UUID4] = mapped_column(UUID(as_uuid=True), ForeignKey("public.Company.id"))'
         and fastapi_class_writer.write_column(
             ColumnInfo(name='company_id', post_gres_datatype='uuid', is_nullable=False, datatype='UUID')
         )
-        != 'company_id = Column(UUID(as_uuid=True), ForeignKey("Company.id"))'
+        != 'company_id = Column(UUID(as_uuid=True), ForeignKey("public.Company.id"))'
     )
     assert (
         fastapi_class_writer.write_column(
@@ -298,43 +221,8 @@ def test_SqlAlchemyFastAPIClassWriter_write_primary_keys(fastapi_class_writer):
 @pytest.mark.sqlalchemy
 def test_SqlAlchemyFastAPIClassWriter_write_foreign_columns(fastapi_class_writer):
     """Verify the write_foreign_columns method returns the expected value."""
-    expected_value = "\t# Table Args\n\t__table_args__ = (\n\t\tPrimaryKeyConstraint('id', name='User_pkey'),\n\t\t{ 'schema': 'public' }\n\t)\n\n\t# Relationships\n\tcompany: Mapped[Company | None] = relationship(\"Company\", back_populates=\"users\", uselist=False)\n"
+    expected_value = "\t# Table Args\n\t__table_args__ = (\n\t\tPrimaryKeyConstraint('id', name='User_pkey'),\n\t\t{ 'schema': 'public' }\n\t)\n"
     assert fastapi_class_writer.write_foreign_columns() == expected_value
-
-
-@pytest.mark.unit
-@pytest.mark.writers
-@pytest.mark.sqlalchemy
-def test_SqlAlchemyFastAPIClassWriter_write_foreign_columns_relationships(blog_tables):
-    """Verify the write_foreign_columns method handles different relationship types correctly."""
-    # Test User model (ONE_TO_ONE with Profile, ONE_TO_MANY with Posts)
-    user_table = [t for t in blog_tables if t.name == 'User'][0]
-    user_writer = SqlAlchemyFastAPIClassWriter(user_table)
-    user_foreign_cols = user_writer.write_foreign_columns()
-
-    assert (
-        'profile: Mapped[Profile | None] = relationship("Profile", back_populates="users", uselist=False)'
-        in user_foreign_cols
-    )
-    assert 'posts: Mapped[list[Post]] = relationship("Post", back_populates="users")' in user_foreign_cols
-
-    # Test Post model (ONE_TO_MANY with Comments, MANY_TO_MANY with Tags)
-    post_table = [t for t in blog_tables if t.name == 'Post'][0]
-    post_writer = SqlAlchemyFastAPIClassWriter(post_table)
-    post_foreign_cols = post_writer.write_foreign_columns()
-
-    assert 'comments: Mapped[list[Comment]] = relationship("Comment", back_populates="posts")' in post_foreign_cols
-    assert 'tags: Mapped[list[Tag]] = relationship("Tag", back_populates="posts")' in post_foreign_cols
-
-    # Test Profile model (ONE_TO_ONE with User)
-    profile_table = [t for t in blog_tables if t.name == 'Profile'][0]
-    profile_writer = SqlAlchemyFastAPIClassWriter(profile_table)
-    profile_foreign_cols = profile_writer.write_foreign_columns()
-
-    assert (
-        'user: Mapped[User | None] = relationship("User", back_populates="profiles", uselist=False)'
-        in profile_foreign_cols
-    )
 
 
 @pytest.mark.unit
@@ -352,7 +240,7 @@ def test_SqlAlchemyFastAPIClassWriter_write_columns(fastapi_class_writer):
     """Verify the write_columns method returns the expected value."""
     expected_value = (
         '\t# Primary Keys\n\tid: Mapped[int] = mapped_column(Integer, primary_key=True)\n\n\t'
-        '# Columns\n\tcompany_id: Mapped[UUID4] = mapped_column(UUID(as_uuid=True), ForeignKey("Company.id"))'
+        '# Columns\n\tcompany_id: Mapped[UUID4] = mapped_column(UUID(as_uuid=True), ForeignKey("public.Company.id"))'
         '\n\temail: Mapped[str | None] = mapped_column(String, nullable=True)\n'
     )
     assert fastapi_class_writer.write_columns() == expected_value
@@ -410,7 +298,10 @@ def test_SqlAlchemyFastAPIWriter_write(fastapi_writer):
     assert 'email: Mapped[str | None] = mapped_column(String, nullable=True)' in output
 
     # Check relationship definitions
-    assert 'company: Mapped[Company | None] = relationship("Company", back_populates="users", uselist=False)' in output
+    assert [line.strip() for line in output.splitlines() if 'relationship(' in line] == [
+        'company: Mapped[Company] = relationship("Company", foreign_keys="[User.company_id]", back_populates="users")',
+        'users: Mapped[list[User]] = relationship("User", foreign_keys="[User.company_id]", back_populates="company")',
+    ]
 
     # Check Insert models
     assert 'class UserInsert(Base):' in output
@@ -419,4 +310,4 @@ def test_SqlAlchemyFastAPIWriter_write(fastapi_writer):
     # Check Update models
     assert 'class UserUpdate(Base):' in output
     assert '"""User Update model."""' in output
-    assert 'id: Mapped[int | None] = mapped_column(Integer, nullable=True)' in output
+    assert 'id: Mapped[int | None]\n' in output.split('class UserUpdate(Base):')[1]

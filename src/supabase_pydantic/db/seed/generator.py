@@ -1,4 +1,6 @@
+import keyword
 import logging
+import re
 from collections.abc import Callable, Generator
 from itertools import islice, product
 from math import inf, prod
@@ -33,6 +35,14 @@ def total_possible_combinations(table: TableInfo) -> float:
     return float(prod(values))  # Ensure that the product is in float to handle large numbers properly.
 
 
+def sql_column_name(column: ColumnInfo) -> str:
+    """Return the column's database name, quoted if SQL would not read it as written."""
+    name: str = column.alias or column.name
+    if re.fullmatch(r'[a-z_][a-z0-9_]*', name) and not keyword.iskeyword(name):
+        return name
+    return f'"{name}"'
+
+
 def random_num_rows() -> int:
     """Generate a random number of rows."""
     return randint(10, MAX_ROWS)
@@ -40,7 +50,7 @@ def random_num_rows() -> int:
 
 def pick_random_foreign_key(column_name: str, table: TableInfo, remember_fn: Callable) -> Any:
     """Pick a random foreign key value for a column."""
-    fk = next((fk for fk in table.foreign_keys if fk.column_name == column_name), None)
+    fk = next((fk for fk in table.foreign_keys if fk.column_name == column_name and not fk.is_reverse), None)
     if fk is None:
         # TODO: change this to debug logging
         # print(f'Could not find foreign table for column {column_name}')
@@ -48,7 +58,8 @@ def pick_random_foreign_key(column_name: str, table: TableInfo, remember_fn: Cal
     else:
         try:
             values = remember_fn(fk.foreign_table_name, fk.foreign_column_name)
-            return choice(list(values))
+            # Nothing to pick yet, e.g. a table that references itself
+            return choice(list(values)) if values else 'NULL'
         except KeyError:
             # TODO: change this to debug logging
             # print(f'Could not find foreign table for column {column_name}')
@@ -173,14 +184,15 @@ def generate_seed_data(tables: list[TableInfo]) -> dict[str, list[list[Any]]]:
             logger.error(f'Could not find table {table_name}')
             continue
 
+        columns = [c for c in table.columns if not c.is_computed]  # computed columns cannot be inserted
         unique_rows = unique_data_rows(table, _remember)
-        fake_data = [[c.name for c in table.columns]]  # Add headers first
+        fake_data = [[c.name for c in columns]]  # Add headers first
         num_rows = len(unique_rows) if unique_rows else random_num_rows()
         # print(unique_rows, num_rows)
 
         for i in range(int(num_rows)):
             row = []
-            for column in table.columns:
+            for column in columns:
                 # Use unique values already generated to coordinate data additions
                 # correctly.
                 if column.is_unique:
@@ -209,10 +221,8 @@ def generate_seed_data(tables: list[TableInfo]) -> dict[str, list[list[Any]]]:
 
         # Modify fake data for datetime sequences
         headers = fake_data[0]
-        fake_data = [
-            guess_datetime_order(row) for row in _rows_for_datetime_parsing(fake_data[1:], headers, table.columns)
-        ]
-        fake_data.insert(0, headers)
+        fake_data = [guess_datetime_order(row) for row in _rows_for_datetime_parsing(fake_data[1:], headers, columns)]
+        fake_data.insert(0, [sql_column_name(c) for c in columns])
 
         # Add foreign keys
         seed_data[table_name] = fake_data

@@ -1,26 +1,79 @@
+import re
 from typing import Any
+
+from inflection import pluralize, singularize
 
 from supabase_pydantic.core.constants import WriterClassType
 from supabase_pydantic.core.models import EnumInfo
 from supabase_pydantic.core.writers.abstract import AbstractClassWriter, AbstractFileWriter, get_section_comment
-from supabase_pydantic.db.constants import RelationType
 from supabase_pydantic.db.database_type import DatabaseType
-from supabase_pydantic.db.models import ColumnInfo, SortedColumns, TableInfo
+from supabase_pydantic.db.models import ColumnInfo, ForeignKeyInfo, SortedColumns, TableInfo
 from supabase_pydantic.utils.types import get_sqlalchemy_v2_type
 
+# Postgres range types and the Python type of their bounds, with the import it needs
+RANGE_BOUNDS = {
+    'int4range': ('int', None),
+    'int8range': ('int', None),
+    'numrange': ('Decimal', 'from decimal import Decimal'),
+    'daterange': ('datetime.date', 'import datetime'),
+    'tsrange': ('datetime.datetime', 'import datetime'),
+    'tstzrange': ('datetime.datetime', 'import datetime'),
+}
 
-def pluralize(word: str) -> str:
-    """Simple English pluralization function.
 
-    Adds 's' to the end of a word, with special cases for common patterns.
-    """
-    # Common irregular plurals
-    if word.endswith('y') and len(word) > 1 and word[-2] not in 'aeiou':
-        return word[:-1] + 'ies'
-    elif word.endswith(('s', 'x', 'z', 'ch', 'sh')):
-        return word + 'es'
-    # Default case - just add 's'
-    return word + 's'
+def column_type(c: ColumnInfo, database_type: DatabaseType) -> tuple[str, str, list[str]]:
+    """Return the SQLAlchemy type expression, the Python type, and the imports they need."""
+    db_type = c.post_gres_datatype.lower()
+    is_array = db_type == 'array' or db_type.endswith('[]')
+
+    if is_array:
+        element = (c.array_element_type or db_type.removesuffix('[]')).removesuffix('[]').lstrip('_').strip('"')
+        element_column = ColumnInfo(name=c.name, post_gres_datatype=element, datatype=element, enum_info=c.enum_info)
+        sql, python, imports = column_type(element_column, database_type)
+        return f'ARRAY({sql})', f'list[{python}]', [*imports, 'from sqlalchemy.dialects.postgresql import ARRAY']
+
+    if c.enum_info is not None:
+        enum_class = c.enum_info.python_class_name()
+        sql = f'Enum(*[e.value for e in {enum_class}], name="{c.enum_info.name}", schema="{c.enum_info.schema}")'
+        return sql, 'str', ['from sqlalchemy import Enum']
+
+    if db_type in RANGE_BOUNDS:
+        bound, bound_import = RANGE_BOUNDS[db_type]
+        imports = [f'from sqlalchemy.dialects.postgresql import {name}' for name in (db_type.upper(), 'Range')]
+        return db_type.upper(), f'Range[{bound}]', imports + ([bound_import] if bound_import else [])
+
+    # Drivers return money as formatted text, and SQLAlchemy cannot read it as a number
+    if db_type == 'money':
+        return 'String', 'str', ['from sqlalchemy import String']
+    if db_type == 'character':
+        db_type = 'char'
+
+    sql, python, import_stmt = get_sqlalchemy_v2_type(
+        db_type, database_type=database_type, default=('String,str', 'from sqlalchemy import String')
+    )
+    imports = import_stmt.split('\n') if import_stmt else []
+    # Geometric types have no SQLAlchemy type; drivers hand them over as text
+    if sql == 'None':
+        return 'String', 'str', ['from sqlalchemy import String']
+    if sql.lower() == 'uuid':
+        sql = 'UUID(as_uuid=True)'
+    elif 'with time zone' in db_type and python == 'datetime.datetime':
+        sql = 'TIMESTAMP(timezone=True)'
+        imports.append('from sqlalchemy.dialects.postgresql import TIMESTAMP')
+    return sql, python, imports
+
+
+def attribute_name(name: str) -> str:
+    """Rename columns that would clash with attributes of SQLAlchemy's declarative base."""
+    return f'field_{name}' if name in ('metadata', 'registry') else name
+
+
+def needs_fetched_default(c: ColumnInfo) -> bool:
+    """Whether the column has a database default the ORM must be told about."""
+    if not c.has_default or c.is_identity:
+        return False
+    # SQLAlchemy already handles serial primary keys
+    return not (c.primary and str(c.default).startswith('nextval('))
 
 
 # FastAPI
@@ -34,8 +87,24 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
         null_defaults: bool = False,
         singular_names: bool = False,
         database_type: DatabaseType = DatabaseType.POSTGRES,
+        tables: dict[tuple[str, str], TableInfo] | None = None,
+        relationships: list[str] | None = None,
     ):
+        """Set up the writer.
+
+        Args:
+            table: The table to write.
+            class_type: Which variant of the model to write.
+            null_defaults: Whether to make every column nullable.
+            singular_names: Whether to singularize class names.
+            database_type: The source database.
+            tables: Every table in the output file, keyed by (schema, name). When given, foreign keys
+                pointing outside the file are left out.
+            relationships: Relationship lines for this class, built from the whole schema.
+        """
         super().__init__(table, class_type, null_defaults, singular_names, database_type)
+        self.tables = tables
+        self.relationships = relationships or []
         self._tname = self._generate_class_name(self.table.name)
         # Access schema from the table object
         self.schema = self.table.schema
@@ -88,7 +157,7 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
             required_fields = [
                 c.name
                 for c in self.table.columns
-                if not (c.is_nullable or c.has_default or c.is_identity or c.is_generated)
+                if not (c.is_nullable or c.has_default or c.is_identity or c.is_generated or c.is_computed)
             ]
             if required_fields:
                 tablename_str += f'\t# Required fields: {", ".join(required_fields)}'
@@ -112,25 +181,15 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
     def write_column(self, c: ColumnInfo) -> str:
         """Method to generate column definition for the class."""
         # Skip auto-generated fields for Insert and Update models
-        if (self.class_type in [WriterClassType.INSERT, WriterClassType.UPDATE]) and c.is_identity:
+        if (self.class_type in [WriterClassType.INSERT, WriterClassType.UPDATE]) and (c.is_identity or c.is_computed):
             return ''
 
-        # base type
-        base_type, pyth_type, import_type = get_sqlalchemy_v2_type(
-            c.post_gres_datatype, database_type=self.database_type
-        )
-        # Handle special types
-        if base_type.lower() == 'uuid':
-            base_type = 'UUID(as_uuid=True)'
-        elif 'with time zone' in c.post_gres_datatype.lower():
-            base_type = 'TIMESTAMP(timezone=True)'
-        # Handle enum types
-        elif c.enum_info is not None:
-            # Use PostgreSQL enum type
-            enum_class_name = c.enum_info.python_class_name()
-            base_type = (
-                f'Enum(*{enum_class_name}._member_names_, name="{c.enum_info.name}", schema="{c.enum_info.schema}")'
-            )
+        # A column whose name clashes with a Python name keeps its database name.
+        db_name = c.alias or c.name
+        is_derived = self.class_type in [WriterClassType.INSERT, WriterClassType.UPDATE]
+
+        base_type, pyth_type, _ = column_type(c, self.database_type)
+        attribute = attribute_name(c.name)
 
         # For Update models, all fields are optional
         force_optional = self.class_type == WriterClassType.UPDATE
@@ -143,40 +202,60 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
         make_nullable = c.is_nullable or self._null_defaults or force_optional
         col_dtype = f'{pyth_type}' + (' | None' if make_nullable else '')
 
-        # field values
+        if is_derived:
+            if db_name != attribute:
+                return f"{attribute}: Mapped[{col_dtype}] = __table__.c['{db_name}']"
+            return f'{attribute}: Mapped[{col_dtype}]'
+
+        positional = [f'"{db_name}"'] if db_name != attribute else []
+        positional.append(base_type)
+        positional.extend(f'ForeignKey("{target}")' for target in self._foreign_key_targets(c))
+
         field_values = dict()
-        field_values_list_first = list()
-
-        # Only add constraints for base model
-        if self.class_type not in [WriterClassType.INSERT, WriterClassType.UPDATE]:
-            if c.primary:
-                field_values['primary_key'] = 'True'
-            if c.is_unique:
-                field_values['unique'] = 'True'
-            # Add comment if available
-            if hasattr(c, 'comment') and c.comment:
-                field_values['comment'] = f'"{c.comment}"'
-            for fk in self.table.foreign_keys:
-                if c.name == fk.column_name:
-                    field_values_list_first.append(f'ForeignKey("{fk.foreign_table_name}.{fk.foreign_column_name}")')
-
+        if c.primary:
+            field_values['primary_key'] = 'True'
+        # Otherwise the ORM sends NULL (or demands a key) instead of letting the database fill it in
+        if needs_fetched_default(c) or c.is_computed:
+            field_values['server_default'] = 'FetchedValue()'
+        if c.is_computed:
+            field_values['server_onupdate'] = 'FetchedValue()'
+        if c.is_unique:
+            field_values['unique'] = 'True'
         # Always add nullable property if applicable
         if make_nullable:
             field_values['nullable'] = 'True'
 
-        field_values_string = ', '.join(field_values_list_first) if len(field_values_list_first) > 0 else ''
-        if len(field_values) > 0:
-            if len(field_values_list_first) > 0:
-                field_values_string += ', '
-            field_values_string += ', '.join([f'{k}={v}' for k, v in field_values.items()])
+        arguments = positional + [f'{k}={v}' for k, v in field_values.items()]
+        return f'{attribute}: Mapped[{col_dtype}] = mapped_column({", ".join(arguments)})'
 
-        # Generate the column definition with cleaner formatting
-        column_def = f'{c.name}: Mapped[{col_dtype}] = mapped_column({base_type}'
-        if field_values_string:
-            column_def += f', {field_values_string}'
-        column_def += ')'
+    def _foreign_keys_by_constraint(self) -> dict[str, list[ForeignKeyInfo]]:
+        """Group this table's own foreign keys by constraint, skipping targets outside the file."""
+        grouped: dict[str, list[ForeignKeyInfo]] = {}
+        for fk in self.table.foreign_keys:
+            if fk.is_reverse:
+                continue
+            if self.tables is not None and (fk.foreign_table_schema, fk.foreign_table_name) not in self.tables:
+                continue
+            columns = grouped.setdefault(fk.constraint_name, [])
+            if all(fk.column_name != other.column_name for other in columns):
+                columns.append(fk)
+        return grouped
 
-        return column_def
+    def _target_name(self, fk: ForeignKeyInfo) -> str:
+        """Return the schema-qualified database name of the column a foreign key points at."""
+        column_name = fk.foreign_column_name
+        target = (self.tables or {}).get((fk.foreign_table_schema, fk.foreign_table_name))
+        if target is not None:
+            column_name = next((c.alias or c.name for c in target.columns if c.name == column_name), column_name)
+        return f'{fk.foreign_table_schema}.{fk.foreign_table_name}.{column_name}'
+
+    def _foreign_key_targets(self, c: ColumnInfo) -> list[str]:
+        """Return the targets of the single-column foreign keys on a column."""
+        return [
+            self._target_name(fks[0])
+            for fks in self._foreign_keys_by_constraint().values()
+            if len(fks) == 1 and fks[0].column_name == c.name
+        ]
 
     def write_primary_keys(self) -> str | None:
         """Method to generate primary key definitions for the class."""
@@ -197,7 +276,7 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
         This method handles the table-level arguments like PrimaryKeyConstraint and schema.
         Originally part of write_foreign_columns, this was split out for better separation of concerns.
         """
-        # Skip for insert and update models
+        # Insert and Update models share the base class's table
         if self.class_type in [WriterClassType.INSERT, WriterClassType.UPDATE]:
             return None
 
@@ -207,100 +286,61 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
         # Add primary key constraints
         for con in self.table.constraints:
             if con.constraint_type() == 'PRIMARY KEY':
-                primary_cols = ', '.join([f"'{c}'" for c in con.columns])
+                primary_cols = ', '.join([f"'{self._db_name(c)}'" for c in con.columns])
                 name_str = f"name='{con.constraint_name}'"
                 table_args.append(f'PrimaryKeyConstraint({primary_cols}, {name_str}),')
 
-        # Add schema information
+        # Composite foreign keys cannot be declared column by column
+        for name, fks in self._foreign_keys_by_constraint().items():
+            if len(fks) > 1:
+                local = ', '.join(f"'{self._db_name(fk.column_name)}'" for fk in fks)
+                remote = ', '.join(f"'{self._target_name(fk)}'" for fk in fks)
+                table_args.append(f"ForeignKeyConstraint([{local}], [{remote}], name='{name}'),")
+
         # Use the actual schema from the table info instead of hardcoding 'public'
         table_args.append(f"{{ 'schema': '{self.schema}' }}")
 
-        if table_args:
-            table_args_str = '\t# Table Args\n\t__table_args__ = (\n'
-            table_args_str += '\n'.join([f'\t\t{a}' for a in table_args]) + '\n\t)'
-            return table_args_str
-        return None
+        table_args_str = '\t# Table Args\n\t__table_args__ = (\n'
+        table_args_str += '\n'.join([f'\t\t{a}' for a in table_args]) + '\n\t)'
+        return table_args_str
+
+    def _db_name(self, column_name: str) -> str:
+        """Return the database name of one of this table's columns."""
+        return next((c.alias or c.name for c in self.table.columns if column_name in (c.name, c.alias)), column_name)
+
+    def write_table_name(self) -> str:
+        """Method to bind the class to its table."""
+        if self.class_type in [WriterClassType.INSERT, WriterClassType.UPDATE]:
+            return f'\t__table__ = {self._tname}.__table__'
+        return f"\t__tablename__ = '{self.table.name}'"
+
+    def write_mapper_args(self) -> str | None:
+        """SQLAlchemy cannot map a class without a primary key, so name one for tables and views lacking it."""
+        if not self.table.columns or any(c.primary for c in self.table.columns):
+            return None
+        # JSON and array values cannot be part of an identity key
+        usable = [
+            c
+            for c in self.table.columns
+            if 'json' not in c.post_gres_datatype.lower()
+            and not c.post_gres_datatype.lower().endswith('[]')
+            and c.post_gres_datatype.lower() != 'array'
+        ]
+        if self.class_type in [WriterClassType.INSERT, WriterClassType.UPDATE]:
+            usable = [c for c in usable if not c.is_identity]
+            names = [f"__table__.c['{c.alias or c.name}']" for c in usable or self.table.columns]
+        else:
+            names = [attribute_name(c.name) for c in usable or self.table.columns]
+        return (
+            '\t# No primary key in the database: rows are identified by their column values.\n'
+            f"\t__mapper_args__ = {{'primary_key': [{', '.join(names)}]}}"
+        )
 
     def write_relationships(self) -> str | None:
-        """Method to generate relationship definitions for the class.
-
-        This method handles all SQLAlchemy relationship definitions, supporting:
-        - ONE_TO_ONE: single instance (e.g., user: User | None)
-        - ONE_TO_MANY: list of instances (e.g., posts: list[Post])
-        - MANY_TO_MANY: list of instances (e.g., tags: list[Tag])
-
-        Originally part of write_foreign_columns, this was split out for better separation of concerns.
-        """
-        relationships = []
-        # Track generated relationship names to prevent duplicates
-        relationship_names = set()
-
-        # Add relationships from foreign keys
-        for fk in self.table.foreign_keys:
-            target_class = self._proper_name(fk.foreign_table_name)
-            # Use exact class name for relationship name to ensure consistency
-            rel_name = target_class.lower()
-
-            # Pluralize name for one-to-many or many-to-many relationships
-            if fk.relation_type != RelationType.ONE_TO_ONE:
-                rel_name = pluralize(rel_name)
-
-            # Skip if we've already processed this relationship
-            if rel_name in relationship_names:
-                continue
-            relationship_names.add(rel_name)
-
-            # Use exact table name for back reference
-            back_ref = pluralize(self._proper_name(self.table.name).lower())
-            if fk.relation_type == RelationType.ONE_TO_ONE:
-                type_hint = f'Mapped[{target_class} | None]'
-                rel_str = (
-                    f'{rel_name}: {type_hint} = relationship('
-                    f'"{target_class}", back_populates="{back_ref}", uselist=False)'
-                )
-            else:  # ONE_TO_MANY or MANY_TO_MANY
-                type_hint = f'Mapped[list[{target_class}]]'
-                rel_str = f'{rel_name}: {type_hint} = relationship("{target_class}", back_populates="{back_ref}")'
-
-            relationships.append(rel_str)
-
-        # Add relationships from relationships list
-        if hasattr(self.table, 'relationships') and self.table.relationships:
-            for rel in self.table.relationships:
-                target_class = self._proper_name(rel.related_table_name)
-                # Use exact class name for relationship name to ensure consistency
-                rel_name = target_class.lower()
-
-                # Pluralize name for one-to-many or many-to-many relationships
-                if rel.relation_type != RelationType.ONE_TO_ONE:
-                    rel_name = pluralize(rel_name)
-
-                # Skip if we've already processed this relationship
-                if rel_name in relationship_names:
-                    continue
-                relationship_names.add(rel_name)
-
-                rel_type = rel.relation_type
-                # Use exact table name for back reference
-                back_ref = pluralize(self._proper_name(self.table.name).lower())
-
-                if rel_type == RelationType.ONE_TO_ONE:
-                    type_hint = f'Mapped[{target_class} | None]'
-                    rel_str = (
-                        f'{rel_name}: {type_hint} = relationship('
-                        f'"{target_class}", back_populates="{back_ref}", uselist=False)'
-                    )
-                else:  # ONE_TO_MANY or MANY_TO_MANY
-                    type_hint = f'Mapped[list[{target_class}]]'
-                    rel_str = f'{rel_name}: {type_hint} = relationship("{target_class}", back_populates="{back_ref}")'
-
-                relationships.append(rel_str)
-
-        if relationships:
-            rel_str = '\t# Relationships\n'
-            rel_str += '\n'.join([f'\t{r}' for r in relationships])
-            return rel_str
-        return None
+        """Method to generate relationship definitions for the class."""
+        if self.class_type in [WriterClassType.INSERT, WriterClassType.UPDATE] or not self.relationships:
+            return None
+        return '\t# Relationships\n' + '\n'.join(f'\t{r}' for r in self.relationships)
 
     def write_operational_class(self) -> str | None:
         """Method to generate operational class definitions."""
@@ -361,6 +401,8 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
 
         # Add extra newline for better spacing
         parts.append('')
+        parts.append(self.write_table_name())
+        parts.append('')
 
         # Class body
         if cols is not None:
@@ -373,6 +415,10 @@ class SqlAlchemyFastAPIClassWriter(AbstractClassWriter):
             # Add extra spacing before table args
             parts.append('')  # Empty line for spacing
             parts.append(table_args.rstrip())  # Remove trailing newlines
+        mapper_args = self.write_mapper_args()
+        if mapper_args is not None:
+            parts.append('')
+            parts.append(mapper_args)
 
         return '\n'.join(parts)
 
@@ -400,24 +446,8 @@ class SqlAlchemyFastAPIWriter(AbstractFileWriter):
         result: str = self.jstr.join(p for p in parts if p is not None)
         return result
 
-    def _dt_imports(
-        self, imports: set, default_import: tuple[Any, Any | None] = ('String,str', 'from sqlalchemy import String')
-    ) -> None:
-        """Update the imports with the necessary data types."""
-
-        def _pyi(c: ColumnInfo) -> str | None:  # pyi = pydantic import  # noqa
-            import_stmt: str | None = get_sqlalchemy_v2_type(
-                c.post_gres_datatype, database_type=self.database_type, default=default_import
-            )[2]
-            # print(f'import_stmt: {import_stmt}')
-            return import_stmt
-
-        # column data types
-        imports.update(filter(None, map(_pyi, (c for t in self.tables for c in t.columns))))
-
     def write_imports(self) -> str:
         """Method to generate the imports for the file."""
-        # standard
         imports = {
             'from __future__ import annotations',
             '',
@@ -427,26 +457,29 @@ class SqlAlchemyFastAPIWriter(AbstractFileWriter):
             'from sqlalchemy.orm import mapped_column',
             'from sqlalchemy.orm import relationship',
         }
-        if any([len(t.primary_key()) > 0 for t in self.tables]):
+        if any(len(t.primary_key()) > 0 for t in self.tables):
             imports.add('from sqlalchemy import PrimaryKeyConstraint')
-
-        # Add Enum import if any enum columns exist
+        if any(len(fks) > 1 for t in self.tables for fks in self._composite_keys(t)):
+            imports.add('from sqlalchemy import ForeignKeyConstraint')
+        if any(needs_fetched_default(c) or c.is_computed for t in self.tables for c in t.columns):
+            imports.add('from sqlalchemy import FetchedValue')
         if any(c.enum_info is not None for t in self.tables for c in t.columns):
-            imports.add('from sqlalchemy import Enum')
-            imports.add('from enum import Enum as PyEnum, auto')
+            imports.add('from enum import Enum as PyEnum')
 
-        # Add TIMESTAMP import if any timestamp with timezone columns exist
-        if any('with time zone' in c.post_gres_datatype.lower() for t in self.tables for c in t.columns):
-            imports.add('from sqlalchemy.dialects.postgresql import TIMESTAMP')
+        for table in self.tables:
+            for column in table.columns:
+                imports.update(column_type(column, self.database_type)[2])
 
-        # column data types
-        self._dt_imports(imports)
+        return '\n'.join(sorted(imports))
 
-        new_imports = set()
-        for i in imports:
-            new_imports.update(i.split('\n'))
-
-        return '\n'.join(sorted(new_imports))
+    def _composite_keys(self, table: TableInfo) -> list[list[ForeignKeyInfo]]:
+        """Group a table's own foreign keys by constraint, keeping targets that are in this file."""
+        known = {(t.schema, t.name) for t in self.tables}
+        grouped: dict[str, dict[str, ForeignKeyInfo]] = {}
+        for fk in table.foreign_keys:
+            if not fk.is_reverse and (fk.foreign_table_schema, fk.foreign_table_name) in known:
+                grouped.setdefault(fk.constraint_name, {}).setdefault(fk.column_name, fk)
+        return [list(columns.values()) for columns in grouped.values()]
 
     def _class_writer_helper(
         self,
@@ -462,7 +495,7 @@ class SqlAlchemyFastAPIWriter(AbstractFileWriter):
             attr = 'write_class' if is_base else 'write_operational_class'
 
             def _method(t: TableInfo) -> Any:
-                writer_instance = self.writer(t, database_type=self.database_type, singular_names=self.singular_names)
+                writer_instance = self._class_writer(t)
                 return getattr(writer_instance, attr)
 
             if 'add_fk' in kwargs:
@@ -472,6 +505,87 @@ class SqlAlchemyFastAPIWriter(AbstractFileWriter):
 
         result: str = self.join([sxn, *classes])
         return result
+
+    def _class_writer(
+        self, table: TableInfo, class_type: WriterClassType = WriterClassType.BASE
+    ) -> AbstractClassWriter:
+        """Build a class writer that knows about the other tables in the file."""
+        return self.writer(
+            table,
+            class_type=class_type,
+            database_type=self.database_type,
+            singular_names=self.singular_names,
+            tables={(t.schema, t.name): t for t in self.tables},  # type: ignore[call-arg]  # SQLAlchemy writers only
+            relationships=self._relationships().get((table.schema, table.name)),
+        )
+
+    def _relationships(self) -> dict[tuple[str, str], list[str]]:
+        """Build both ends of every relationship from the foreign keys, so back_populates always match."""
+        tables = {(t.schema, t.name): t for t in self.tables}
+        lines: dict[tuple[str, str], list[str]] = {}
+        taken = {key: {attribute_name(c.name) for c in t.columns} for key, t in tables.items()}
+
+        def _unique(key: tuple[str, str], name: str) -> str:
+            candidate, number = name, 1
+            while candidate in taken[key]:
+                candidate = f'{name}_rel' if number == 1 else f'{name}_rel{number}'
+                number += 1
+            taken[key].add(candidate)
+            return candidate
+
+        def _class(table: TableInfo) -> str:
+            return str(SqlAlchemyFastAPIClassWriter(table, singular_names=self.singular_names)._tname)
+
+        for key, child in sorted(tables.items()):
+            grouped: dict[str, list] = {}
+            for fk in child.foreign_keys:
+                if not fk.is_reverse and (fk.foreign_table_schema, fk.foreign_table_name) in tables:
+                    columns = grouped.setdefault(fk.constraint_name, [])
+                    if all(fk.column_name != other.column_name for other in columns):
+                        columns.append(fk)
+            targets = [(fks[0].foreign_table_schema, fks[0].foreign_table_name) for fks in grouped.values()]
+
+            for name, fks in sorted(grouped.items()):
+                parent_key = (fks[0].foreign_table_schema, fks[0].foreign_table_name)
+                parent = tables[parent_key]
+                columns = [c for c in child.columns if c.name in {fk.column_name for fk in fks}]
+                if len(columns) != len(fks) or not any(c.primary for c in child.columns + parent.columns):
+                    continue
+                if not any(c.primary for c in child.columns) or not any(c.primary for c in parent.columns):
+                    continue
+
+                primary = {c.name for c in child.columns if c.primary}
+                one_to_one = {c.name for c in columns} == primary or (len(columns) == 1 and columns[0].is_unique)
+
+                # author_id -> author; otherwise name it after the referenced table
+                stem = re.sub(r'_id$', '', columns[0].name) if len(columns) == 1 else ''
+                forward = stem if stem and stem != columns[0].name else singularize(parent.name.lower())
+                forward = _unique(key, forward)
+
+                backward = singularize(child.name.lower()) if one_to_one else pluralize(child.name.lower())
+                if targets.count(parent_key) > 1 or parent_key == key:
+                    backward = f'{backward}_as_{forward}'
+                backward = _unique(parent_key, backward)
+
+                child_class, parent_class = _class(child), _class(parent)
+                foreign = ', '.join(f'{child_class}.{attribute_name(c.name)}' for c in columns)
+                foreign = f'"[{foreign}]"'
+                remote = ''
+                if parent_key == key:
+                    referenced = ', '.join(f'{parent_class}.{attribute_name(fk.foreign_column_name)}' for fk in fks)
+                    remote = f', remote_side="[{referenced}]"'
+                optional = ' | None' if any(c.is_nullable for c in columns) else ''
+
+                lines.setdefault(key, []).append(
+                    f'{forward}: Mapped[{parent_class}{optional}] = relationship('
+                    f'"{parent_class}", foreign_keys={foreign}{remote}, back_populates="{backward}")'
+                )
+                back_type = f'{child_class} | None' if one_to_one else f'list[{child_class}]'
+                lines.setdefault(parent_key, []).append(
+                    f'{backward}: Mapped[{back_type}] = relationship('
+                    f'"{child_class}", foreign_keys={foreign}, back_populates="{forward}")'
+                )
+        return lines
 
     def _collect_enum_infos(self) -> list[EnumInfo]:
         """Collect all unique enum infos from all tables."""
@@ -497,9 +611,13 @@ class SqlAlchemyFastAPIWriter(AbstractFileWriter):
             enum_class = [f'class {class_name}(PyEnum):', f'\t"""Enum for {enum_info.schema}.{enum_info.name}."""']
 
             # Add enum members
+            members: set[str] = set()
             for value in enum_info.values:
-                member_name = value.upper()
-                enum_class.append(f"\t{member_name} = '{value}'")
+                member_name = enum_info.python_member_name(value).upper()
+                while member_name in members:
+                    member_name += '_'
+                members.add(member_name)
+                enum_class.append(f'\t{member_name} = {value!r}')
 
             enum_classes.append('\n'.join(enum_class))
         return enum_classes
@@ -570,12 +688,7 @@ class SqlAlchemyFastAPIWriter(AbstractFileWriter):
         classes = []
         for table in self.tables:
             # Create writer with the specified class type
-            writer = self.writer(
-                table,
-                class_type=class_type,
-                database_type=self.database_type,
-                singular_names=self.singular_names,
-            )
+            writer = self._class_writer(table, class_type)
             class_def = writer.write_class()
             if class_def:
                 classes.append(class_def)

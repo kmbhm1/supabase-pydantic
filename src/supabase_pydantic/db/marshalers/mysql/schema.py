@@ -1,7 +1,7 @@
 """MySQL schema marshaler implementation."""
 
 import logging
-from typing import Any
+from typing import Any, cast
 
 from supabase_pydantic.core.models import EnumInfo
 from supabase_pydantic.db.database_type import DatabaseType
@@ -224,7 +224,8 @@ class MySQLSchemaMarshaler(BaseSchemaMarshaler):
                         column.get('IDENTITY_GENERATION'),
                         column.get('UDT_NAME', column.get('DATA_TYPE')),
                         column.get('ARRAY_ELEMENT_TYPE'),
-                        column.get('COLUMN_COMMENT', ''),  # Add column description/comment as 12th value
+                        column.get('description', column.get('COLUMN_COMMENT', '')),
+                        column.get('is_computed'),
                     )
                 )
             else:
@@ -238,8 +239,39 @@ class MySQLSchemaMarshaler(BaseSchemaMarshaler):
         return processed_data
 
     def process_constraints(self, constraint_data: list[tuple]) -> list[tuple]:
-        """Process constraint data from database-specific format."""
-        return constraint_data
+        """Process constraint data from database-specific format.
+
+        The connector returns dictionaries, with the columns as one comma-separated string and the
+        constraint type spelled out. Tuples are passed through unchanged.
+        """
+        type_codes = {'PRIMARY KEY': 'p', 'UNIQUE': 'u', 'FOREIGN KEY': 'f', 'CHECK': 'c'}
+        processed = []
+        for row in constraint_data:
+            if isinstance(row, dict):
+                columns = row['columns'].split(',') if row['columns'] else []
+                constraint_type = type_codes.get(row['constraint_type'], row['constraint_type'])
+                row = (
+                    row['constraint_name'],
+                    row['table_name'],
+                    columns,
+                    constraint_type,
+                    row['constraint_definition'],
+                )
+            processed.append(row)
+        return processed
+
+    def _foreign_key_rows(self, fk_data: list[tuple]) -> list[tuple]:
+        """Turn dictionary foreign key rows into tuples, in the order the shared marshaler unpacks them."""
+        keys = (
+            'table_schema',
+            'table_name',
+            'column_name',
+            'foreign_table_schema',
+            'foreign_table_name',
+            'foreign_column_name',
+            'constraint_name',
+        )
+        return [tuple(row[k] for k in keys) if isinstance(row, dict) else row for row in cast(list[Any], fk_data)]
 
     def get_table_details_from_columns(self, column_data: list[dict[str, Any]]) -> dict[tuple[str, str], TableInfo]:
         """Get table details from column data.
@@ -270,7 +302,7 @@ class MySQLSchemaMarshaler(BaseSchemaMarshaler):
             fk_data: Raw foreign key data from database.
         """
         # Process the foreign key data and add it to the tables
-        add_foreign_key_info_to_table_details(tables, fk_data)
+        add_foreign_key_info_to_table_details(tables, self._foreign_key_rows(fk_data))
 
     def construct_table_info(
         self,
@@ -295,6 +327,7 @@ class MySQLSchemaMarshaler(BaseSchemaMarshaler):
         processed_column_data = self.process_columns(column_data)
         logger.debug(f'Processed column data count: {len(processed_column_data)}')
         processed_constraint_data = self.process_constraints(constraint_data)
+        fk_data = self._foreign_key_rows(fk_data)
 
         # Construct table information
         tables = get_table_details_from_columns(

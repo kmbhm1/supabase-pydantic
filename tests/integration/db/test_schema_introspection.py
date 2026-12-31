@@ -1,115 +1,61 @@
 """Integration tests for database schema introspection.
 
-These tests require an actual database connection with test tables to run.
+These tests require an actual database connection; they create the tables they read.
 """
 
 import os
+from typing import Any
 
 import pytest
-from dotenv import load_dotenv
 
+from supabase_pydantic.db.builder import construct_tables
+from supabase_pydantic.db.constants import DatabaseConnectionType
 from supabase_pydantic.db.database_type import DatabaseType
-from supabase_pydantic.db.factory import DatabaseFactory
 from supabase_pydantic.db.models import PostgresConnectionParams
 
+from .conftest import POSTGRES_SCHEMA
 
-# Load environment variables from .env file
-load_dotenv()
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.db,
+    pytest.mark.construction,
+    pytest.mark.skipif(
+        not os.environ.get('RUN_DB_TESTS'),
+        reason='Database integration tests are disabled. Set RUN_DB_TESTS=1 to enable.',
+    ),
+]
 
 
-@pytest.fixture
-def postgres_params():
-    """Get database connection parameters from environment variables."""
-    return PostgresConnectionParams(
-        dbname=os.environ.get('TEST_DB_NAME', 'postgres'),
-        user=os.environ.get('TEST_DB_USER', 'postgres'),
-        password=os.environ.get('TEST_DB_PASS', 'postgres'),
-        host=os.environ.get('TEST_DB_HOST', 'localhost'),
-        port=os.environ.get('TEST_DB_PORT', '5432'),
+def check_keys(tables: list[Any]) -> None:
+    """Primary keys and foreign keys reach the table models."""
+    by_name = {t.name: t for t in tables}
+    assert [c.name for c in by_name['authors'].columns if c.primary] == ['id']
+
+    composite = [(fk.column_name, fk.foreign_column_name) for fk in by_name['cities'].foreign_keys]
+    assert sorted(composite) == [('country', 'country'), ('region_code', 'code')]
+
+
+def test_read_postgres_schema(postgres_schema_url):
+    """Read tables and keys from Postgres."""
+    result = construct_tables(
+        conn_type=DatabaseConnectionType.DB_URL,
+        db_type=DatabaseType.POSTGRES,
+        schemas=(POSTGRES_SCHEMA,),
+        connection_params=PostgresConnectionParams(db_url=postgres_schema_url),
     )
+    check_keys(result[POSTGRES_SCHEMA])
 
 
-@pytest.fixture
-def postgres_url():
-    """Get database URL from environment variables."""
-    return os.environ.get(
-        'TEST_DB_URL',
-        'postgresql://postgres:postgres@localhost:5432/postgres',
+@pytest.mark.skipif(not os.environ.get('RUN_MYSQL_TESTS'), reason='Set RUN_MYSQL_TESTS=1 to enable.')
+def test_read_mysql_schema(mysql_schema):
+    """Read tables, keys and enums from MySQL."""
+    schema = mysql_schema['database']
+    url = 'mysql://{user}:{password}@{host}:{port}/{database}'.format(**mysql_schema)
+    result = construct_tables(
+        conn_type=DatabaseConnectionType.DB_URL, db_type=DatabaseType.MYSQL, schemas=(schema,), db_url=url
     )
+    check_keys(result[schema])
 
-
-@pytest.fixture
-def schema_reader(postgres_params):
-    """Create a schema reader for postgres database testing."""
-    # Create connector and schema reader using the factory
-    connector = DatabaseFactory.create_connector(DatabaseType.POSTGRES, connection_params=postgres_params)
-    return DatabaseFactory.create_schema_reader(DatabaseType.POSTGRES, connector=connector)
-
-
-@pytest.mark.integration
-@pytest.mark.db
-@pytest.mark.connection
-@pytest.mark.construction
-@pytest.mark.skipif(
-    not os.environ.get('RUN_DB_TESTS'),
-    reason='Database integration tests are disabled. Set RUN_DB_TESTS=1 to enable.',
-)
-def test_read_schema_integration(schema_reader):
-    """Test reading schema information using local connection parameters."""
-    try:
-        schemas = schema_reader.get_schemas()
-        assert isinstance(schemas, list)
-        assert len(schemas) > 0
-
-        # Get tables for the first schema
-        schema = schemas[0]  # Usually 'public'
-        tables = schema_reader.get_tables(schema)
-        assert isinstance(tables, list)
-
-        # If there are tables, check their structure
-        if tables:
-            table = tables[0]
-            assert table.name is not None
-
-            # Get columns for the first table
-            columns = schema_reader.get_columns(schema, table.name)
-            assert isinstance(columns, list)
-
-            # Check column structure if columns exis
-            if columns:
-                column = columns[0]
-                assert column.name is not None
-                assert column.data_type is not None
-    except Exception as e:
-        pytest.skip(f'Could not read schema: {str(e)}')
-
-
-@pytest.mark.integration
-@pytest.mark.db
-@pytest.mark.connection
-@pytest.mark.construction
-@pytest.mark.skipif(
-    not os.environ.get('RUN_DB_TESTS'),
-    reason='Database integration tests are disabled. Set RUN_DB_TESTS=1 to enable.',
-)
-def test_read_schema_from_url_integration(postgres_url):
-    """Test reading schema information using a database URL."""
-    try:
-        connector = DatabaseFactory.create_connector(DatabaseType.POSTGRES, connection_params={'db_url': postgres_url})
-        reader = DatabaseFactory.create_schema_reader(DatabaseType.POSTGRES, connector=connector)
-
-        schemas = reader.get_schemas()
-        assert isinstance(schemas, list)
-        assert len(schemas) > 0
-
-        # Get tables for the first schema
-        schema = schemas[0]  # Usually 'public'
-        tables = reader.get_tables(schema)
-        assert isinstance(tables, list)
-
-        # If there are tables, check their structure
-        if tables:
-            table = tables[0]
-            assert table.name is not None
-    except Exception as e:
-        pytest.skip(f'Could not read schema: {str(e)}')
+    (status,) = [c for t in result[schema] if t.name == 'books' for c in t.columns if c.name == 'status']
+    assert status.enum_info is not None
+    assert status.enum_info.values == ['draft', 'out-of-print']

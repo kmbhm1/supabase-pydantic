@@ -193,6 +193,7 @@ def analyze_table_relationships(tables: dict) -> None:
                     foreign_table_name=table.name,
                     foreign_column_name=fk.column_name,
                     relation_type=reverse_type,
+                    is_reverse=True,
                 )
                 foreign_table.foreign_keys.append(reverse_fk)
 

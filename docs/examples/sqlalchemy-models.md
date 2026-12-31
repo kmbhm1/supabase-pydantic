@@ -42,76 +42,83 @@ The SQLAlchemy generator creates three types of models for each table:
 
 ### Example Output
 
-For a table like `users`:
+For a `users` table that references `organizations`, generated with `--singular-names` (without it, the classes are named `Users`, `UsersInsert`, and so on). The `Organization` classes are left out here:
 
 ```python
 from __future__ import annotations
-from sqlalchemy import ForeignKey, Integer, String
-from sqlalchemy.dialects.postgresql import UUID, TIMESTAMP
+
+from pydantic import UUID4
+from sqlalchemy import FetchedValue, ForeignKey, Integer, PrimaryKeyConstraint, Text
+from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
 
 class Base(DeclarativeBase):
     """Declarative Base Class."""
+
     pass
+
 
 class User(Base):
     """User base class."""
-    
-    # Class for table: users
-    
+
+    # Class for table: public.users
+
+    __tablename__ = 'users'
+
     # Primary Keys
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    
+
     # Columns
-    email: Mapped[str | None] = mapped_column(String, nullable=True)
-    name: Mapped[str] = mapped_column(String)
-    organization_id: Mapped[UUID4] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id"))
-    
+    name: Mapped[str] = mapped_column(Text)
+    organization_id: Mapped[UUID4] = mapped_column(UUID(as_uuid=True), ForeignKey('public.organizations.id'))
+    email: Mapped[str | None] = mapped_column(Text, nullable=True)
+
     # Relationships
-    organization: Mapped[Organization] = relationship("Organization", back_populates="users")
-    
-    # Table Args
-    __table_args__ = (
-        { 'schema': 'public' }
+    organization: Mapped[Organization] = relationship(
+        'Organization', foreign_keys='[User.organization_id]', back_populates='users'
     )
+
+    # Table Args
+    __table_args__ = (PrimaryKeyConstraint('id', name='users_pkey'), {'schema': 'public'})
+
 
 class UserInsert(Base):
     """User Insert model."""
-    
+
     # Use this model for inserting new records into users table.
     # Auto-generated and identity fields are excluded.
     # Fields with defaults are optional.
     # Primary key field(s): id
-    # Required fields: id, name, organization_id
-    
+    # Required fields: name, organization_id
+
+    __table__ = User.__table__
+
     # Primary Keys
-    id: Mapped[int] = mapped_column(Integer)
-    
+    id: Mapped[int | None]
+
     # Columns
-    email: Mapped[str | None] = mapped_column(String, nullable=True)
-    name: Mapped[str] = mapped_column(String)
-    organization_id: Mapped[UUID4] = mapped_column(UUID(as_uuid=True))
-    
-    # Relationships
-    organization: Mapped[Organization] = relationship("Organization", back_populates="users")
+    name: Mapped[str]
+    organization_id: Mapped[UUID4]
+    email: Mapped[str | None]
+
 
 class UserUpdate(Base):
     """User Update model."""
-    
+
     # Use this model for updating existing records in users table.
     # All fields are optional to support partial updates.
     # Primary key field(s) should be used to identify records: id
-    
+
+    __table__ = User.__table__
+
     # Primary Keys
-    id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    
+    id: Mapped[int | None]
+
     # Columns
-    email: Mapped[str | None] = mapped_column(String, nullable=True)
-    name: Mapped[str | None] = mapped_column(String, nullable=True)
-    organization_id: Mapped[UUID4 | None] = mapped_column(UUID(as_uuid=True), nullable=True)
-    
-    # Relationships
-    organization: Mapped[Organization | None] = relationship("Organization", back_populates="users")
+    name: Mapped[str | None]
+    organization_id: Mapped[UUID4 | None]
+    email: Mapped[str | None]
 ```
 
 ## Key Features
@@ -120,7 +127,7 @@ class UserUpdate(Base):
 
 - Complete representation of table structure
 - Proper handling of primary keys
-- Relationship definitions with back-populates
+- Relationships, defined on both sides of each foreign key
 - Table arguments including schema
 
 ### 2. Insert Models
@@ -134,7 +141,7 @@ class UserUpdate(Base):
 
 - All fields are optional to support partial updates
 - Primary key fields are included but nullable
-- Maintains relationship definitions
+- Map to the base model's table, so they carry no relationships of their own
 - Optimized for PATCH/PUT operations
 
 ## Using SQLAlchemy Models with FastAPI

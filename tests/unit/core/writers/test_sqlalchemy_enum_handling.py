@@ -93,13 +93,14 @@ def test_SqlAlchemyFastAPIClassWriter_write_column_with_enum(enum_table):
 
     # Test non-nullable enum
     status_result = writer.write_column(status_col)
-    assert 'Enum(*PublicProductStatusEnum._member_names_, name="product_status", schema="public")' in status_result
+    assert 'Enum(*[e.value for e in PublicProductStatusEnum], name="product_status", schema="public")' in status_result
     assert 'Mapped[str]' in status_result
 
     # Test nullable enum
     category_result = writer.write_column(category_col)
     assert (
-        'Enum(*PublicProductCategoryEnum._member_names_, name="product_category", schema="public")' in category_result
+        'Enum(*[e.value for e in PublicProductCategoryEnum], name="product_category", schema="public")'
+        in category_result
     )
     assert 'Mapped[str | None]' in category_result
     assert 'nullable=True' in category_result
@@ -179,10 +180,10 @@ def test_SqlAlchemyFastAPIWriter_write_with_enums(enum_tables):
 
     # Check enum field usage
     assert (
-        'status: Mapped[str] = mapped_column(Enum(*PublicProductStatusEnum._member_names_, name="product_status", schema="public"))'
+        'status: Mapped[str] = mapped_column(Enum(*[e.value for e in PublicProductStatusEnum], name="product_status", schema="public"))'
         in output
     )
     assert (
-        'department: Mapped[str] = mapped_column(Enum(*HrDepartmentEnum._member_names_, name="department", schema="hr"))'
+        'department: Mapped[str] = mapped_column(Enum(*[e.value for e in HrDepartmentEnum], name="department", schema="hr"))'
         in output
     )

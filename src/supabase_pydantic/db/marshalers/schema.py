@@ -158,7 +158,9 @@ def add_user_defined_types_to_tables(
     # First, process direct enum mappings
     for mapping in mappings:
         table_key = (schema, mapping.table_name)
-        enum_info = next((e for e in enums if e.type_name == mapping.type_name), None)
+        enum_info = next(
+            (e for e in enums if (e.type_name, e.namespace) == (mapping.type_name, mapping.namespace)), None
+        )
         enum_values = enum_info.enum_values if enum_info else None
         if table_key in tables:
             if mapping.column_name in [c.name for c in tables[table_key].columns]:

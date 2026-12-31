@@ -37,7 +37,7 @@ SELECT
     kcu.referenced_table_schema AS foreign_table_schema,
     kcu.referenced_table_name AS foreign_table_name,
     kcu.referenced_column_name AS foreign_column_name,
-    tc.constraint_name
+    tc.constraint_name AS constraint_name
 FROM
     information_schema.table_constraints AS tc
 JOIN
@@ -45,9 +45,12 @@ JOIN
 ON
     tc.constraint_name = kcu.constraint_name
     AND tc.constraint_schema = kcu.constraint_schema
+    AND tc.table_name = kcu.table_name
 WHERE
     tc.constraint_type = 'FOREIGN KEY'
-    AND tc.constraint_schema = %s;
+    AND tc.constraint_schema = %s
+ORDER BY
+    tc.table_name, tc.constraint_name, kcu.ordinal_position;
 """
 
 GET_ALL_PUBLIC_TABLES_AND_COLUMNS = """
@@ -104,8 +107,8 @@ ORDER BY
 
 ENUMS_QUERY = """
 SELECT
-    -- Enum type name (use column_name + '_enum' to create a unique type name)
-    CONCAT(c.column_name, '_enum') AS type_name,
+    -- MySQL enums are anonymous, so name each after its table and column
+    CONCAT(c.table_name, '_', c.column_name, '_enum') AS type_name,
     -- Namespace is the schema name
     c.table_schema AS namespace,
     -- Owner - MySQL doesn't track owner the same way, use current user
@@ -121,7 +124,7 @@ SELECT
     SUBSTRING(
         COLUMN_TYPE,
         LOCATE('enum(', COLUMN_TYPE) + 5,
-        LENGTH(COLUMN_TYPE) - LOCATE('enum(', COLUMN_TYPE) - 6
+        LENGTH(COLUMN_TYPE) - LOCATE('enum(', COLUMN_TYPE) - 5
     ) AS enum_values
 FROM
     information_schema.columns c
@@ -135,7 +138,7 @@ SELECT
     c.column_name AS column_name,
     c.table_name AS table_name,
     c.table_schema AS namespace,
-    c.data_type AS type_name,
+    CONCAT(c.table_name, '_', c.column_name, '_', c.data_type) AS type_name,
     CASE
         WHEN c.data_type = 'enum' THEN 'e'
         WHEN c.data_type = 'set' THEN 's'

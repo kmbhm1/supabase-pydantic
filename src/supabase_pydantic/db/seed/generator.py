@@ -40,7 +40,7 @@ def random_num_rows() -> int:
 
 def pick_random_foreign_key(column_name: str, table: TableInfo, remember_fn: Callable) -> Any:
     """Pick a random foreign key value for a column."""
-    fk = next((fk for fk in table.foreign_keys if fk.column_name == column_name), None)
+    fk = next((fk for fk in table.foreign_keys if fk.column_name == column_name and not fk.is_reverse), None)
     if fk is None:
         # TODO: change this to debug logging
         # print(f'Could not find foreign table for column {column_name}')
@@ -48,7 +48,8 @@ def pick_random_foreign_key(column_name: str, table: TableInfo, remember_fn: Cal
     else:
         try:
             values = remember_fn(fk.foreign_table_name, fk.foreign_column_name)
-            return choice(list(values))
+            # Nothing to pick yet, e.g. a table that references itself
+            return choice(list(values)) if values else 'NULL'
         except KeyError:
             # TODO: change this to debug logging
             # print(f'Could not find foreign table for column {column_name}')

@@ -168,6 +168,7 @@ class ForeignKeyInfo(AsDictParent):
     foreign_column_name: str
     foreign_table_schema: str = 'public'
     relation_type: RelationType | None = None  # E.g., "One-to-One", "One-to-Many"
+    is_reverse: bool = False  # Added to the referenced table; it is not a constraint on that table
 
 
 @dataclass

@@ -1,5 +1,106 @@
 # CHANGELOG
 
+## v0.26.31 (2026-12-31)
+
+### Build
+
+* build: move from Poetry to uv (#148)
+
+* build: move from Poetry to uv
+
+Dependencies move to [project] and a dev dependency group, with the same
+version ranges. poetry-core stays as the build backend, so the built
+package is unchanged.
+
+The release job built before the version bump, so every merge failed
+trying to re-upload the previous version and only the version commit&#39;s
+own run published. Build after the bump and skip versions PyPI already
+has. semantic-release also updates and commits uv.lock.
+
+Add PR checks that rehearse a release and generate models from throwaway
+Postgres and MySQL services.
+
+Co-Authored-By: Claude Sonnet 5.6 &lt;noreply@anthropic.com&gt;
+Claude-Session: https://claude.ai/code/session_017FeVM91AoBzgfDXESbRQSa
+
+* build: pin uv for the release lock step
+
+Co-Authored-By: Claude Sonnet 5.6 &lt;noreply@anthropic.com&gt;
+Claude-Session: https://claude.ai/code/session_017FeVM91AoBzgfDXESbRQSa
+
+---------
+
+Co-authored-by: Claude Sonnet 5.6 &lt;noreply@anthropic.com&gt; ([`ca956a4`](https://github.com/kmbhm1/supabase-pydantic/commit/ca956a4ee763d390b3552916b9718a2e1d627d05))
+
+### Fix
+
+* fix: make generated SQLAlchemy models importable (#149)
+
+* fix: make generated SQLAlchemy models importable
+
+SQLAlchemy output raised on import: classes had no __tablename__, and
+referenced columns were given foreign keys pointing back the wrong way.
+The smoke test only syntax-checked it, so this went unnoticed; it now
+imports the output and configures the mappers.
+
+SQLAlchemy output:
+- add __tablename__; Insert and Update classes share the base table
+- emit foreign keys only on the referencing side, schema-qualified
+- build both ends of each relationship from the real keys
+- handle arrays, enums, money, geometric types and database defaults
+
+Introspection, which also affects Pydantic output:
+- MySQL primary keys, foreign keys and enum values were dropped
+- composite foreign keys paired every column with every other
+- same-named tables or types in other schemas leaked into a schema
+
+Also sanitise enum member names that are not valid identifiers, and
+stop seed generation crashing on self-referencing tables.
+
+Co-Authored-By: Claude Sonnet 5.6 &lt;noreply@anthropic.com&gt;
+Claude-Session: https://claude.ai/code/session_017FeVM91AoBzgfDXESbRQSa
+
+* test: repair integration tests and run them on PRs
+
+With RUN_DB_TESTS set they failed because no connector was registered,
+and several turned real errors into skips. They now create their own
+schemas, fail when something breaks, and check that generated models
+work against Postgres and MySQL. The PR checks run them.
+
+Co-Authored-By: Claude Sonnet 5.6 &lt;noreply@anthropic.com&gt;
+Claude-Session: https://claude.ai/code/session_017FeVM91AoBzgfDXESbRQSa
+
+* test: install SQLAlchemy in the tox environment
+
+The new tests import the generated SQLAlchemy models, and tox builds its
+own environment from an explicit dependency list.
+
+Co-Authored-By: Claude Sonnet 5.6 &lt;noreply@anthropic.com&gt;
+Claude-Session: https://claude.ai/code/session_017FeVM91AoBzgfDXESbRQSa
+
+* fix: handle computed columns, odd names and ranges
+
+Stress testing the generated SQLAlchemy models turned up more cases
+that failed to import or to write rows:
+
+- computed columns were sent a value on insert, which the database
+  rejects; they are now fetched, and left out of Insert and Update
+  models (Pydantic too) and seed data
+- column names that are not Python identifiers, such as &#34;with-dash&#34; or
+  &#34;1st&#34;, produced syntax errors; leading underscores broke Pydantic
+- columns named metadata or registry clashed with SQLAlchemy
+- range columns were typed as str and could not be assigned
+
+Seed data now names columns as the database does, and the FastAPI
+example in the docs uses Pydantic schemas, so that it runs.
+
+Co-Authored-By: Claude Sonnet 5.6 &lt;noreply@anthropic.com&gt;
+Claude-Session: https://claude.ai/code/session_017FeVM91AoBzgfDXESbRQSa
+
+---------
+
+Co-authored-by: Claude Sonnet 5.6 &lt;noreply@anthropic.com&gt; ([`190b768`](https://github.com/kmbhm1/supabase-pydantic/commit/190b76891cbf344f7934815fad42f9b476d71041))
+
 ## v0.26.30 (2026-12-31)
 
 ### Chore

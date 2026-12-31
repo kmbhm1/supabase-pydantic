@@ -308,6 +308,7 @@ deps =
     pytest-mypy
     pytest-mock
     pyyaml
+    sqlalchemy>=2,<3
 commands =
     pytest {posargs:tests} --cov=supabase_pydantic --cov-report=term-missing
 

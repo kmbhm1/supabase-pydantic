@@ -1,5 +1,36 @@
 # CHANGELOG
 
+## v0.26.30 (2026-12-31)
+
+### Chore
+
+* chore(deps): fix filelock and pillow alerts (#147)
+
+* chore(deps): fix filelock and pillow alerts
+
+Upgrade filelock 4.2.4 -&gt; 4.7.0; the alerts are fixed by 4.3.0.
+
+Pillow 13.0.0 is the latest release and GHSA-rr9w-vmjp-9cg9 has no
+patched version yet. Pillow was only installed through matplotlib, which
+no tracked code imports, so drop matplotlib rather than wait. Drop the
+fonttools pin too: it was only there to patch a matplotlib dependency.
+
+Dev dependencies only; the published package is unaffected.
+
+Co-Authored-By: Claude Sonnet 5.6 &lt;noreply@anthropic.com&gt;
+Claude-Session: https://claude.ai/code/session_017FeVM91AoBzgfDXESbRQSa
+
+* chore(deps): drop unused networkx dev dependency
+
+Its only user was poc/visualize_relationships.py, which is gone.
+
+Co-Authored-By: Claude Sonnet 5.6 &lt;noreply@anthropic.com&gt;
+Claude-Session: https://claude.ai/code/session_017FeVM91AoBzgfDXESbRQSa
+
+---------
+
+Co-authored-by: Claude Sonnet 5.6 &lt;noreply@anthropic.com&gt; ([`b7bdb30`](https://github.com/kmbhm1/supabase-pydantic/commit/b7bdb309007bef3520790312ded7b38962332f6d))
+
 ## v0.26.29 (2026-10-24)
 
 ### Chore
